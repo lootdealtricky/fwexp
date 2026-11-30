@@ -111,7 +111,8 @@ async function checkFlipkartShortUrl(urls) {
 
       if (
   decoded.includes("shopsy.in") ||
-  decoded.includes("shopsy.com")
+  decoded.includes("shopsy.com") ||
+  decode.includes("meesho")
 ) {
   return true
 }
