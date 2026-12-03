@@ -18,9 +18,12 @@ const phpEndpoint = process.env.PHP_ENDPOINT; // जैसे 'https://lootdealt
 const apiSecret = process.env.PHP_SECRET || 'your_secret_key';
 const downloadDir = path.join(__dirname, 'downloads');
 
-// Continuous loop settings
-const batchLimit = Number(process.env.BATCH_LIMIT || 100);
+// Continuous loop & backward (older messages) settings
+const batchLimit = Number(process.env.BATCH_LIMIT || 50);
 const loopIntervalMs = Number(process.env.LOOP_INTERVAL_MS || 6000); // डिफ़ॉल्ट 6 सेकंड
+const enablePhpSend = String(process.env.ENABLE_PHP_SEND || 'true').toLowerCase() !== 'false';
+const resetAtOldest = String(process.env.RESET_AT_OLDEST || 'true').toLowerCase() !== 'false';
+let currentOffsetId = process.env.OFFSET_ID ? Number(process.env.OFFSET_ID) : 0; // 0 = latest से शुरू करके पीछे जाना
 
 if (!fs.existsSync(downloadDir)) {
   fs.mkdirSync(downloadDir, { recursive: true });
@@ -33,9 +36,8 @@ function hasImgbbLink(text) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// पहले से प्रोसेस किए गए message_id को इस रन के लिए याद रखने के लिए (बड़े सेट के लिए सीमा के साथ)
 const processedMessageIds = new Set();
-const MAX_TRACKED_IDS = 5000;
+const MAX_TRACKED_IDS = 10000;
 
 function trackMessageId(id) {
   processedMessageIds.add(id);
@@ -46,6 +48,9 @@ function trackMessageId(id) {
 }
 
 async function sendToPhp(savedPath, message) {
+  if (!enablePhpSend) {
+    return { skipped: true, reason: 'ENABLE_PHP_SEND=false' };
+  }
   if (!phpEndpoint) {
     console.warn('PHP_ENDPOINT सेट नहीं है, डेटा PHP को नहीं भेजा गया।');
     return null;
@@ -73,13 +78,30 @@ async function sendToPhp(savedPath, message) {
 async function processBatch(client) {
   let count = 0;
   let skippedImgbb = 0;
+  let fetchedInBatch = 0;
+  let lowestMsgIdInBatch = null;
 
-  for await (const message of client.iterMessages(channel, { limit: batchLimit })) {
+  const iterOptions = { limit: batchLimit };
+  if (currentOffsetId > 0) {
+    // iterMessages में offsetId से पुराने (कम ID वाले) मैसेज मिलते हैं
+    iterOptions.offsetId = currentOffsetId;
+  }
+
+  console.log(
+    `पुराने मैसेज स्कैन शुरू... offsetId=${currentOffsetId || 'LATEST'} | limit=${batchLimit}`
+  );
+
+  for await (const message of client.iterMessages(channel, iterOptions)) {
+    fetchedInBatch++;
+    if (lowestMsgIdInBatch === null || message.id < lowestMsgIdInBatch) {
+      lowestMsgIdInBatch = message.id;
+    }
+
     if (!message.media) continue;
 
     const caption = message.message || '';
 
-    // 1. कैप्शन में पहले से ImgBB लिंक हो तो स्किप करें
+    // 1. कैप्शन में पहले से ImgBB लिंक हो तो स्किप करें (उसे न छेड़ें)
     if (hasImgbbLink(caption)) {
       skippedImgbb++;
       continue;
@@ -110,7 +132,6 @@ async function processBatch(client) {
     } catch (err) {
       console.error(`PHP/मीडिया प्रोसेस करने में एरर (Msg ${message.id}):`, err.message);
     } finally {
-      // लोकल फ़ाइल ज़रूर साफ़ करें ताकि डिस्क न भरे
       if (savedPath && fs.existsSync(savedPath)) {
         try {
           fs.unlinkSync(savedPath);
@@ -124,7 +145,17 @@ async function processBatch(client) {
     }
   }
 
-  console.log(`बैच पूरा हुआ! प्रोसेस: ${count} | ImgBB स्किप: ${skippedImgbb}`);
+  // अगले बैच के लिए offsetId को सबसे पुराने मैसेज ID पर सेट करें ताकि पीछे की ओर बढ़े
+  if (fetchedInBatch > 0 && lowestMsgIdInBatch !== null) {
+    currentOffsetId = lowestMsgIdInBatch;
+  } else if (resetAtOldest) {
+    console.log('सबसे पुराने मैसेज तक पहुँच गए — offsetId रीसेट करके फिर से शुरू किया जा रहा है...');
+    currentOffsetId = 0;
+  }
+
+  console.log(
+    `बैच पूरा हुआ! प्रोसेस: ${count} | ImgBB स्किप: ${skippedImgbb} | अगला offsetId: ${currentOffsetId || 'LATEST'}`
+  );
 }
 
 async function startBotLoop() {
@@ -159,9 +190,8 @@ async function startBotLoop() {
   }
 }
 
-// Render के port binding और health check के लिए Express route
 app.get('/', (req, res) => {
-  res.status(200).send('OK - Running');
+  res.status(200).send('OK - Backward Old Media Loop Running');
 });
 
 app.listen(PORT, () => {
