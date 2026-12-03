@@ -14,16 +14,24 @@ const apiId = Number(process.env.API_ID);
 const apiHash = process.env.API_HASH;
 const stringSession = new StringSession(process.env.STRING_SESSION || '');
 const channel = process.env.CHANNEL;
-const phpEndpoint = process.env.PHP_ENDPOINT; // जैसे 'https://lootdealtricky.in/tg2wp/mig.php'
-const apiSecret = process.env.PHP_SECRET || 'your_secret_key';
-const downloadDir = path.join(__dirname, 'downloads');
 
-// Continuous loop & backward (older messages) settings
-const batchLimit = Number(process.env.BATCH_LIMIT || 50);
-const loopIntervalMs = Number(process.env.LOOP_INTERVAL_MS || 6000); // डिफ़ॉल्ट 6 सेकंड
-const enablePhpSend = String(process.env.ENABLE_PHP_SEND || 'true').toLowerCase() !== 'false';
-const resetAtOldest = String(process.env.RESET_AT_OLDEST || 'true').toLowerCase() !== 'false';
-let currentOffsetId = process.env.OFFSET_ID ? Number(process.env.OFFSET_ID) : 0; // 0 = latest से शुरू करके पीछे जाना
+// जैसे 'https://lootdealtricky.in/tg2wp/mig.php'
+const phpEndpoint = process.env.PHP_ENDPOINT;
+const apiSecret = process.env.PHP_SECRET || 'hvhjhgyuyt78687697t8784';
+
+// ImgBB keys seedha index.js file se hi uthengi (env variable ki zaroorat nahi)
+const imgbbApiKeys = [
+  '904870685da8a7a613347ca9dd71bb12',
+  '1ac014abb1ae3974f6a5f2aefd471cfe',
+  '72d1a839d9aa44c5b753f75fcdf07373',
+  '1db21c53686390a92ddcef8c6e51fd7a',
+  '96fe90ea37c61f68e1c50864e0e0e7d5',
+  'ddaa9d6e90942755881721bd236e0487',
+];
+
+const downloadDir = path.join(__dirname, 'downloads');
+const expiredBatchLimit = Number(process.env.EXPIRED_BATCH_LIMIT || 15);
+const loopIntervalMs = Number(process.env.LOOP_INTERVAL_MS || 8000);
 
 if (!fs.existsSync(downloadDir)) {
   fs.mkdirSync(downloadDir, { recursive: true });
@@ -36,129 +44,156 @@ function hasImgbbLink(text) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const processedMessageIds = new Set();
-const MAX_TRACKED_IDS = 10000;
+let keyCursor = 0;
 
-function trackMessageId(id) {
-  processedMessageIds.add(id);
-  if (processedMessageIds.size > MAX_TRACKED_IDS) {
-    const firstId = processedMessageIds.values().next().value;
-    processedMessageIds.delete(firstId);
-  }
+function extractMsgIdFromUrlOrItem(item) {
+  if (item.message_id) return Number(item.message_id);
+  const url = String(item.old_url || '');
+  const m = url.match(/file_(\d+)/i);
+  return m ? Number(m[1]) : null;
 }
 
-async function sendToPhp(savedPath, message) {
-  if (!enablePhpSend) {
-    return { skipped: true, reason: 'ENABLE_PHP_SEND=false' };
-  }
+async function fetchExpiredItemsFromPhp() {
   if (!phpEndpoint) {
-    console.warn('PHP_ENDPOINT सेट नहीं है, डेटा PHP को नहीं भेजा गया।');
+    console.warn('PHP_ENDPOINT सेट नहीं है।');
+    return [];
+  }
+  const url = `${phpEndpoint}?action=get_expired&secret=${encodeURIComponent(apiSecret)}&limit=${expiredBatchLimit}`;
+  const res = await axios.get(url, { timeout: 20000 });
+  if (res.data && res.data.ok && Array.isArray(res.data.items)) {
+    return res.data.items;
+  }
+  return [];
+}
+
+async function uploadBufferToImgBB(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  if (!Array.isArray(imgbbApiKeys) || imgbbApiKeys.length === 0) {
+    console.warn('index.js में कोई ImgBB key मौजूद नहीं है।');
     return null;
   }
 
+  const binary = fs.readFileSync(filePath);
+  if (!binary || binary.length === 0) return null;
+
+  const base64Image = binary.toString('base64');
+
+  for (let attempt = 0; attempt < imgbbApiKeys.length; attempt++) {
+    const idx = (keyCursor + attempt) % imgbbApiKeys.length;
+    const key = imgbbApiKeys[idx];
+
+    try {
+      const form = new URLSearchParams();
+      form.append('key', key);
+      form.append('image', base64Image);
+
+      const res = await axios.post('https://api.imgbb.com/1/upload', form.toString(), {
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        timeout: 25000,
+      });
+
+      if (res.data && res.data.success && res.data.data && res.data.data.url) {
+        keyCursor = (idx + 1) % imgbbApiKeys.length;
+        return String(res.data.data.url);
+      }
+    } catch (err) {
+      console.warn(`ImgBB key #${idx} फेल: ${err.message}`);
+    }
+  }
+  return null;
+}
+
+async function sendUpdatedUrlToPhp(item, newImgbbUrl) {
   const form = new FormData();
   form.append('secret', apiSecret);
-  form.append('message_id', String(message.id));
-  form.append('caption', message.message || '');
-
-  if (savedPath && fs.existsSync(savedPath)) {
-    form.append('file', fs.createReadStream(savedPath));
-  }
+  form.append('action', 'update_url');
+  form.append('target', String(item.target));
+  form.append('target_id', String(item.target_id));
+  form.append('old_url', String(item.old_url));
+  form.append('new_url', String(newImgbbUrl));
 
   const res = await axios.post(phpEndpoint, form, {
     headers: form.getHeaders(),
-    maxContentLength: Infinity,
-    maxBodyLength: Infinity,
-    timeout: 60000,
+    timeout: 20000,
   });
-
   return res.data;
 }
 
-async function processBatch(client) {
-  let count = 0;
-  let skippedImgbb = 0;
-  let fetchedInBatch = 0;
-  let lowestMsgIdInBatch = null;
+async function downloadMediaForExpiredItem(client, item) {
+  const candidateMsgId = extractMsgIdFromUrlOrItem(item);
+  const fileName = `exp_${item.target}_${item.target_id}_${Date.now()}`;
+  const targetFile = path.join(downloadDir, fileName);
 
-  const iterOptions = { limit: batchLimit };
-  if (currentOffsetId > 0) {
-    // iterMessages में offsetId से पुराने (कम ID वाले) मैसेज मिलते हैं
-    iterOptions.offsetId = currentOffsetId;
+  if (candidateMsgId && channel) {
+    try {
+      const messages = await client.getMessages(channel, { ids: [candidateMsgId] });
+      const msg = Array.isArray(messages) ? messages[0] : null;
+      if (msg && msg.media) {
+        const caption = msg.message || '';
+        if (hasImgbbLink(caption)) {
+          return { skippedImgbb: true, savedPath: null };
+        }
+        const savedPath = await client.downloadMedia(msg, { outputFile: targetFile });
+        const actualPath = savedPath || (fs.existsSync(targetFile) ? targetFile : null);
+        if (actualPath) {
+          return { skippedImgbb: false, savedPath: actualPath };
+        }
+      }
+    } catch (err) {
+      console.warn(`Msg ID ${candidateMsgId} से मीडिया डाउनलोड नहीं हो सका: ${err.message}`);
+    }
   }
 
-  console.log(
-    `पुराने मैसेज स्कैन शुरू... offsetId=${currentOffsetId || 'LATEST'} | limit=${batchLimit}`
-  );
+  return { skippedImgbb: false, savedPath: null };
+}
 
-  for await (const message of client.iterMessages(channel, iterOptions)) {
-    fetchedInBatch++;
-    if (lowestMsgIdInBatch === null || message.id < lowestMsgIdInBatch) {
-      lowestMsgIdInBatch = message.id;
-    }
+async function processExpiredQueue(client) {
+  const items = await fetchExpiredItemsFromPhp();
+  if (!items.length) {
+    console.log('कोई pending एक्सपायर telegram.org आइटम क्यू में नहीं मिला।');
+    return;
+  }
 
-    if (!message.media) continue;
+  console.log(`PHP से ${items.length} एक्सपायर आइटम मिले — सिर्फ़ इन्हीं का मीडिया डाउनलोड किया जाएगा...`);
 
-    const caption = message.message || '';
-
-    // 1. कैप्शन में पहले से ImgBB लिंक हो तो स्किप करें (उसे न छेड़ें)
-    if (hasImgbbLink(caption)) {
-      skippedImgbb++;
-      continue;
-    }
-
-    // 2. इसी सेशन में पहले प्रोसेस हो चुका message_id हो तो स्किप करें
-    if (processedMessageIds.has(message.id)) {
-      continue;
-    }
-
-    count++;
-    const fileName = `${message.id}_${Date.now()}`;
-    const targetFile = path.join(downloadDir, fileName);
+  for (const item of items) {
     let savedPath = null;
-
     try {
-      savedPath = await client.downloadMedia(message, {
-        outputFile: targetFile,
-      });
+      console.log(`चेक कर रहा है: [${item.target} #${item.target_id}] URL=${item.old_url}`);
+      const dl = await downloadMediaForExpiredItem(client, item);
 
-      const actualPath = savedPath || (fs.existsSync(targetFile) ? targetFile : null);
-      console.log(`Message ID: ${message.id} | Saved: ${actualPath}`);
+      if (dl.skippedImgbb) {
+        console.log(`स्किप (पहले से ImgBB मौजूद): [${item.target} #${item.target_id}]`);
+        continue;
+      }
 
-      const phpResponse = await sendToPhp(actualPath, message);
-      console.log(`PHP Response (Msg ${message.id}):`, phpResponse);
+      if (!dl.savedPath) {
+        console.log(`मीडिया उपलब्ध नहीं मिला (स्किप): [${item.target} #${item.target_id}]`);
+        continue;
+      }
 
-      trackMessageId(message.id);
+      savedPath = dl.savedPath;
+      const newImgbbUrl = await uploadBufferToImgBB(savedPath);
+      if (!newImgbbUrl) {
+        console.warn(`ImgBB अपलोड विफल: [${item.target} #${item.target_id}]`);
+        continue;
+      }
+
+      const phpRes = await sendUpdatedUrlToPhp(item, newImgbbUrl);
+      console.log(`अपडेट रिस्पॉन्स [${item.target} #${item.target_id}] -> ${newImgbbUrl}:`, phpRes);
     } catch (err) {
-      console.error(`PHP/मीडिया प्रोसेस करने में एरर (Msg ${message.id}):`, err.message);
+      console.error(`आइटम प्रोसेस एरर [${item.target} #${item.target_id}]:`, err.message);
     } finally {
       if (savedPath && fs.existsSync(savedPath)) {
         try {
           fs.unlinkSync(savedPath);
         } catch (_) {}
       }
-      if (fs.existsSync(targetFile)) {
-        try {
-          fs.unlinkSync(targetFile);
-        } catch (_) {}
-      }
     }
   }
-
-  // अगले बैच के लिए offsetId को सबसे पुराने मैसेज ID पर सेट करें ताकि पीछे की ओर बढ़े
-  if (fetchedInBatch > 0 && lowestMsgIdInBatch !== null) {
-    currentOffsetId = lowestMsgIdInBatch;
-  } else if (resetAtOldest) {
-    console.log('सबसे पुराने मैसेज तक पहुँच गए — offsetId रीसेट करके फिर से शुरू किया जा रहा है...');
-    currentOffsetId = 0;
-  }
-
-  console.log(
-    `बैच पूरा हुआ! प्रोसेस: ${count} | ImgBB स्किप: ${skippedImgbb} | अगला offsetId: ${currentOffsetId || 'LATEST'}`
-  );
 }
 
-async function startBotLoop() {
+async function startWorkerLoop() {
   const client = new TelegramClient(stringSession, apiId, apiHash, {
     connectionRetries: 5,
     retryDelay: 2000,
@@ -166,16 +201,16 @@ async function startBotLoop() {
   });
 
   await client.connect();
-  console.log('Telegram से कनेक्ट हो गया...');
+  console.log('Telegram क्लाइंट कनेक्ट हो गया (Expired-only queue mode, local ImgBB keys)...');
 
   while (true) {
     try {
       if (!client.connected) {
         await client.connect();
       }
-      await processBatch(client);
+      await processExpiredQueue(client);
     } catch (err) {
-      console.error('Loop एरर:', err.message);
+      console.error('Worker loop एरर:', err.message);
       try {
         if (!client.connected) {
           await client.connect();
@@ -185,18 +220,18 @@ async function startBotLoop() {
       }
     }
 
-    console.log(`अगले चक्र के लिए ${Math.round(loopIntervalMs / 1000)} सेकंड इंतज़ार...`);
+    console.log(`अगले चेक के लिए ${Math.round(loopIntervalMs / 1000)} सेकंड इंतज़ार...`);
     await sleep(loopIntervalMs);
   }
 }
 
 app.get('/', (req, res) => {
-  res.status(200).send('OK - Backward Old Media Loop Running');
+  res.status(200).send('OK - Expired telegram.org queue worker active');
 });
 
 app.listen(PORT, () => {
   console.log(`Express server running on port ${PORT}`);
-  startBotLoop().catch((err) => {
-    console.error('Fatal bot loop error:', err);
+  startWorkerLoop().catch((err) => {
+    console.error('Fatal worker loop error:', err);
   });
 });
