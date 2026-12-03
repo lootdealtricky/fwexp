@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const FormData = require('form-data');
+const express = require('express');
 
 const apiId = Number(process.env.API_ID);
 const apiHash = process.env.API_HASH;
@@ -75,4 +76,6 @@ async function sendToPhp(savedPath, message) {
 
   console.log(`पूरा हुआ! कुल ${count} मीडिया फाइलें प्रोसेस हुईं।`);
   await client.disconnect();
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => console.log('Running'));
 })();
