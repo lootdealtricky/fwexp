@@ -6,6 +6,7 @@ const path = require('path');
 const axios = require('axios');
 const FormData = require('form-data');
 const express = require('express');
+const app = express();
 
 const apiId = Number(process.env.API_ID);
 const apiHash = process.env.API_HASH;
