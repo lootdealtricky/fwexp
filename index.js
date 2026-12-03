@@ -20,7 +20,7 @@ const downloadDir = path.join(__dirname, 'downloads');
 
 // Continuous loop settings
 const batchLimit = Number(process.env.BATCH_LIMIT || 100);
-const loopIntervalMs = Number(process.env.LOOP_INTERVAL_MS || 60000); // डिफ़ॉल्ट 60 सेकंड
+const loopIntervalMs = Number(process.env.LOOP_INTERVAL_MS || 6000); // डिफ़ॉल्ट 6 सेकंड
 
 if (!fs.existsSync(downloadDir)) {
   fs.mkdirSync(downloadDir, { recursive: true });
