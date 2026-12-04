@@ -1,1576 +1,1370 @@
 
 "use strict";
 
-/**
- * Telegram Photo Recovery Worker
- * Version: 2.0
- *
- * Telegram MTProto + WordPress PHP Queue + ImgBB
- *
- * Existing WordPress posts/meta are updated only.
- * No new WordPress posts are created.
- */
+/*
+|--------------------------------------------------------------------------
+| LDT Telegram Expired Photo Recovery Worker
+|--------------------------------------------------------------------------
+| Telegram channel -> Find original photo -> Download -> ImgBB -> WordPress
+|
+| IMPORTANT:
+| 1. Only Telegram photos are recovered.
+| 2. No new WordPress posts are created.
+| 3. If a photo is not found, the queue item remains pending.
+| 4. Never send skip_reason for a normal "photo not found" result.
+|--------------------------------------------------------------------------
+*/
 
-// ==================================================
-// 1. IMPORTS
-// ==================================================
-
+const { TelegramClient } = require("telegram");
+const { StringSession } = require("telegram/sessions");
+const crypto = require("crypto");
 const http = require("http");
 
-const {
-  TelegramClient
-} = require("telegram");
-
-const {
-  StringSession
-} = require("telegram/sessions");
-
-// ==================================================
-// 2. ENVIRONMENT VARIABLES
-// Keep existing variable names
-// ==================================================
+// ==========================================================================
+// 1. EXISTING ENVIRONMENT VARIABLES
+// ==========================================================================
 
 const API_ID = Number(process.env.API_ID || 0);
-
 const API_HASH = process.env.API_HASH || "";
 
-const CHANNEL = process.env.CHANNEL || "-1002354926121";
+const CHANNEL = process.env.CHANNEL || "";
 
 const PHP_ENDPOINT =
-  process.env.PHP_ENDPOINT ||
-  "https://lootdealtricky.in/tg2wp/mig.php";
+    process.env.PHP_ENDPOINT ||
+    "https://lootdealtricky.in/tg2wp/mig.php";
 
 const PHP_SECRET = process.env.PHP_SECRET || "";
-
 const STRING_SESSION = process.env.STRING_SESSION || "";
 
 const EXPIRED_BATCH_LIMIT = Number(
-  process.env.EXPIRED_BATCH_LIMIT || 10
+    process.env.EXPIRED_BATCH_LIMIT || 10
 );
 
 const LOOP_DELAY_MS = Number(
-  process.env.LOOP_DELAY_MS || 2500
+    process.env.LOOP_DELAY_MS || 2500
 );
 
 const MEDIA_DOWNLOAD_TIMEOUT_MS = Number(
-  process.env.MEDIA_DOWNLOAD_TIMEOUT_MS || 22000
+    process.env.MEDIA_DOWNLOAD_TIMEOUT_MS || 22000
 );
 
 const IMGBB_UPLOAD_TIMEOUT_MS = Number(
-  process.env.IMGBB_UPLOAD_TIMEOUT_MS || 20000
+    process.env.IMGBB_UPLOAD_TIMEOUT_MS || 20000
 );
 
 const MAX_MEDIA_BYTES = Number(
-  process.env.MAX_MEDIA_BYTES || 4 * 1024 * 1024
+    process.env.MAX_MEDIA_BYTES || 4 * 1024 * 1024
 );
 
 const PORT = Number(process.env.PORT || 10000);
 
-// ImgBB keys are supplied through environment variables.
-// Format: IMGBB_API_KEYS=KEY1,KEY2,KEY3
 
-const IMGBB_API_KEYS = (
-  process.env.IMGBB_API_KEYS || ""
-)
-  .split(",")
-  .map((key) => key.trim())
-  .filter(Boolean);
+// ==========================================================================
+// 2. HARDCODED SETTINGS
+//    These do NOT need Environment Variables.
+// ==========================================================================
 
-// ==================================================
-// 3. WORKER SETTINGS
-// ==================================================
+// Replace these placeholders with your NEW ImgBB API keys.
+// Do not reuse keys that have already been exposed publicly.
 
-const MIN_MATCH_SCORE = Number(
-  process.env.MIN_MATCH_SCORE || 35
-);
+const IMGBB_API_KEYS = [
+    "PASTE_NEW_IMGBB_API_KEY_1",
+    "PASTE_NEW_IMGBB_API_KEY_2",
+    "PASTE_NEW_IMGBB_API_KEY_3",
+    "PASTE_NEW_IMGBB_API_KEY_4",
+    "PASTE_NEW_IMGBB_API_KEY_5",
+    "PASTE_NEW_IMGBB_API_KEY_6"
+];
 
-const MIN_MATCH_GAP = Number(
-  process.env.MIN_MATCH_GAP || 12
-);
+const MIN_MATCH_SCORE = 35;
+const MIN_MATCH_GAP = 12;
 
-const MESSAGE_SEARCH_LIMIT = Number(
-  process.env.MESSAGE_SEARCH_LIMIT || 100
-);
+const MESSAGE_SEARCH_LIMIT = 100;
 
-const RETRY_COOLDOWN_MS = Number(
-  process.env.RETRY_COOLDOWN_MS || 600000
-);
-
-const MAX_RETRY_ATTEMPTS = Number(
-  process.env.MAX_RETRY_ATTEMPTS || 5
-);
+const RETRY_COOLDOWN_MS = 10 * 60 * 1000;
+const MAX_RETRY_ATTEMPTS = 5;
 
 const REQUEST_TIMEOUT_MS = 20000;
 
-// ==================================================
-// 4. GLOBAL STATE
-// ==================================================
+const VALID_IMGBB_API_KEYS = IMGBB_API_KEYS.filter(
+    key =>
+        typeof key === "string" &&
+        key.trim() !== "" &&
+        !key.startsWith("PASTE_NEW_")
+);
 
-let keyCursor = 0;
 
-let clientInstance = null;
+// ==========================================================================
+// 3. GLOBAL VARIABLES
+// ==========================================================================
 
-let clientInitPromise = null;
+let telegramClient = null;
+let workerRunning = false;
+let shuttingDown = false;
 
-let workerBusy = false;
-
-// Prevent repeatedly retrying the same item.
-// This cache is in-memory and resets when the process restarts.
+let imgBBKeyIndex = 0;
 
 const retryCache = new Map();
 
-// ==================================================
-// 5. BASIC HELPERS
-// ==================================================
+
+// ==========================================================================
+// 4. LOGGING
+// ==========================================================================
+
+function log(message, extra = "") {
+    const timestamp = new Date().toISOString();
+
+    if (extra !== "") {
+        console.log(`[${timestamp}] ${message}`, extra);
+    } else {
+        console.log(`[${timestamp}] ${message}`);
+    }
+}
 
 function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function itemKey(item) {
-  return [
-    item.target || "",
-    item.target_id || "",
-    item.old_url || ""
-  ].join("|");
-}
 
-function log(message) {
-  console.log(
-    `[${new Date().toISOString()}] ${message}`
-  );
-}
+// ==========================================================================
+// 5. CONFIGURATION VALIDATION
+// ==========================================================================
 
-function withTimeout(promise, ms, label = "Operation") {
-  let timer;
+function validateConfiguration() {
+    const missing = [];
 
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      reject(
-        new Error(`${label} timed out after ${ms}ms`)
-      );
-    }, ms);
-  });
+    if (!API_ID || !Number.isFinite(API_ID)) {
+        missing.push("API_ID");
+    }
 
-  return Promise.race([
-    promise,
-    timeoutPromise
-  ]).finally(() => {
-    clearTimeout(timer);
-  });
-}
+    if (!API_HASH) {
+        missing.push("API_HASH");
+    }
 
-// ==================================================
-// 6. HTTP HELPERS
-// ==================================================
+    if (!PHP_SECRET) {
+        missing.push("PHP_SECRET");
+    }
 
-async function fetchJson(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
-  const controller = new AbortController();
+    if (!STRING_SESSION) {
+        missing.push("STRING_SESSION");
+    }
 
-  const timer = setTimeout(
-    () => controller.abort(),
-    timeoutMs
-  );
+    if (!PHP_ENDPOINT) {
+        missing.push("PHP_ENDPOINT");
+    }
 
-  try {
-    const res = await fetch(url, {
-      ...options,
-      signal: controller.signal
-    });
+    if (VALID_IMGBB_API_KEYS.length === 0) {
+        missing.push("At least one valid ImgBB API key in index.js");
+    }
 
-    const text = await res.text();
-
-    let data = null;
+    if (missing.length > 0) {
+        throw new Error(
+            "Missing configuration: " + missing.join(", ")
+        );
+    }
 
     try {
-      data = JSON.parse(text);
+        new URL(PHP_ENDPOINT);
     } catch {
-      data = null;
+        throw new Error("PHP_ENDPOINT is not a valid URL.");
     }
 
-    return {
-      status: res.status,
-      ok: res.ok,
-      data,
-      raw: text
-    };
-
-  } finally {
-    clearTimeout(timer);
-  }
+    log("Configuration validation successful.");
+    log(`ImgBB API keys available: ${VALID_IMGBB_API_KEYS.length}`);
 }
 
-async function downloadBuffer(url, timeoutMs = 12000) {
-  const controller = new AbortController();
 
-  const timer = setTimeout(
-    () => controller.abort(),
-    timeoutMs
-  );
+// ==========================================================================
+// 6. GENERIC TIMEOUT HELPER
+// ==========================================================================
 
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      redirect: "follow"
-    });
+async function withTimeout(promise, timeoutMs, errorMessage) {
+    let timeout;
 
-    if (!res.ok) {
-      return null;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise((_, reject) => {
+                timeout = setTimeout(() => {
+                    reject(new Error(errorMessage || "Operation timed out"));
+                }, timeoutMs);
+            })
+        ]);
+    } finally {
+        clearTimeout(timeout);
     }
-
-    const contentLength = Number(
-      res.headers.get("content-length") || 0
-    );
-
-    if (
-      contentLength > 0 &&
-      contentLength > MAX_MEDIA_BYTES
-    ) {
-      return null;
-    }
-
-    const arrBuf = await res.arrayBuffer();
-
-    const buf = Buffer.from(arrBuf);
-
-    if (
-      buf.length === 0 ||
-      buf.length > MAX_MEDIA_BYTES
-    ) {
-      return null;
-    }
-
-    return buf;
-
-  } catch {
-    return null;
-
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
-// ==================================================
-// 7. GRAMJS CONNECTION
-// ==================================================
 
-async function connectFreshGramJsClient() {
+// ==========================================================================
+// 7. HTTP REQUEST HELPER
+// ==========================================================================
 
-  const client = new TelegramClient(
-    new StringSession(STRING_SESSION),
-    API_ID,
-    API_HASH,
-    {
-      connectionRetries: 5,
-      retryDelay: 1500,
-      timeout: 20,
-      autoReconnect: true
-    }
-  );
-
-  await client.connect();
-
-  const authorized = await client.isUserAuthorized();
-
-  if (!authorized) {
-    await client.disconnect();
-
-    throw new Error(
-      "Telegram session is not authorized. Generate a valid StringSession."
-    );
-  }
-
-  return client;
-}
-
-async function getTelegramClient(forceReconnect = false) {
-
-  if (!API_ID || !API_HASH || !STRING_SESSION) {
-    throw new Error(
-      "Missing API_ID, API_HASH, or STRING_SESSION in environment variables."
-    );
-  }
-
-  if (forceReconnect) {
-
-    if (clientInstance) {
-      try {
-        await clientInstance.disconnect();
-      } catch {
-        // Ignore disconnect error
-      }
-
-      clientInstance = null;
-    }
-
-    clientInitPromise = null;
-  }
-
-  if (clientInstance && clientInstance.connected) {
-    return clientInstance;
-  }
-
-  if (!clientInitPromise) {
-
-    clientInitPromise = (async () => {
-
-      const client = await connectFreshGramJsClient();
-
-      clientInstance = client;
-
-      log("GramJS connected and authorized.");
-
-      return client;
-
-    })().catch((err) => {
-
-      clientInitPromise = null;
-
-      throw err;
-    });
-  }
-
-  return clientInitPromise;
-}
-
-// ==================================================
-// 8. DATE HELPERS
-// ==================================================
-
-function parsePostTimestamp(item) {
-
-  if (
-    typeof item.post_timestamp === "number" &&
-    item.post_timestamp > 0
-  ) {
-    return item.post_timestamp;
-  }
-
-  if (item.post_date) {
-
-    const parsed = Date.parse(
-      String(item.post_date).replace(" ", "T")
-    );
-
-    if (!Number.isNaN(parsed)) {
-      return Math.floor(parsed / 1000);
-    }
-  }
-
-  return null;
-}
-
-// ==================================================
-// 9. TEXT NORMALIZATION
-// ==================================================
-
-function normalizeText(value) {
-
-  return String(value || "")
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/https?:\/\/\S+/gi, " ")
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function getMessageText(msg) {
-
-  let text = String(msg.message || "");
-
-  // Include URLs from message entities where available.
-
-  const entities = msg.entities || [];
-
-  for (const entity of entities) {
-
-    if (entity.url) {
-      text += " " + entity.url;
-    }
-
-    if (entity.textUrl) {
-      text += " " + entity.textUrl;
-    }
-  }
-
-  return text;
-}
-
-function extractUrls(text) {
-
-  const matches = String(text || "").match(
-    /https?:\/\/[^\s<>"'()[\]]+/gi
-  ) || [];
-
-  return matches.map((url) =>
-    url.replace(/[.,;!?]+$/, "")
-  );
-}
-
-function normalizeUrl(url) {
-
-  try {
-
-    const parsed = new URL(String(url));
-
-    const hostname = parsed.hostname
-      .toLowerCase()
-      .replace(/^www\./, "");
-
-    return (
-      hostname +
-      parsed.pathname.replace(/\/+$/, "") +
-      parsed.search
-    );
-
-  } catch {
-    return String(url || "")
-      .trim()
-      .toLowerCase();
-  }
-}
-
-// ==================================================
-// 10. MESSAGE MATCHING
-// ==================================================
-
-function scoreChannelMessage(
-  msgText,
-  msgDateSec,
-  item
-) {
-
-  const rawText = String(msgText || "");
-
-  const hay = normalizeText(rawText);
-
-  if (!hay) {
-    return 0;
-  }
-
-  let score = 0;
-
-  const query = normalizeText(
-    item.search_query || ""
-  );
-
-  const numbers = Array.isArray(item.numbers)
-    ? item.numbers
-    : [];
-
-  const firstLink = item.first_link || "";
-
-  const relatedLinks = Array.isArray(
-    item.related_links
-  )
-    ? item.related_links
-    : [];
-
-  const messageUrls = extractUrls(rawText)
-    .map(normalizeUrl);
-
-  // Exact first product link match.
-
-  if (firstLink) {
-
-    const normalized = normalizeUrl(firstLink);
-
-    if (messageUrls.includes(normalized)) {
-      score += 65;
-    }
-  }
-
-  // Related product link match.
-
-  for (const link of relatedLinks) {
-
-    if (
-      link &&
-      messageUrls.includes(normalizeUrl(link))
-    ) {
-      score += 35;
-      break;
-    }
-  }
-
-  // Caption keyword matching.
-
-  if (query) {
-
-    const noiseWords = new Set([
-      "अगर", "टरन", "जगह", "आपक",
-      "इसस", "अपड", "नक", "पर",
-      "और", "है", "का", "की", "के",
-      "the", "and", "for", "with",
-      "this", "that", "from", "your"
-    ]);
-
-    const words = query
-      .split(/\s+/)
-      .filter((word) =>
-        word.length >= 2 &&
-        !noiseWords.has(word)
-      );
-
-    let matched = 0;
-
-    for (const word of words) {
-
-      if (hay.includes(word)) {
-        matched++;
-      }
-    }
-
-    score += Math.min(matched * 8, 40);
-  }
-
-  // Numeric matching.
-
-  let numberMatches = 0;
-
-  for (const num of numbers) {
-
-    const n = String(num).trim();
-
-    if (
-      n &&
-      new RegExp(
-        `(^|\\D)${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=\\D|$)`
-      ).test(rawText)
-    ) {
-      numberMatches++;
-    }
-  }
-
-  score += Math.min(numberMatches * 5, 15);
-
-  // Date proximity.
-
-  const postSec = parsePostTimestamp(item);
-
-  if (postSec && msgDateSec) {
-
-    const diffHours = Math.abs(
-      msgDateSec - postSec
-    ) / 3600;
-
-    if (diffHours <= 1) {
-      score += 30;
-    } else if (diffHours <= 6) {
-      score += 24;
-    } else if (diffHours <= 24) {
-      score += 18;
-    } else if (diffHours <= 72) {
-      score += 10;
-    } else if (diffHours <= 168) {
-      score += 4;
-    }
-  }
-
-  return score;
-}
-
-// ==================================================
-// 11. PHOTO DETECTION
-// ==================================================
-
-function isTelegramPhotoMessage(msg) {
-
-  if (!msg || !msg.media) {
-    return false;
-  }
-
-  // Telegram native photo.
-
-  if (msg.photo) {
-    return true;
-  }
-
-  const mediaClass = msg.media.className || "";
-
-  return mediaClass === "MessageMediaPhoto";
-}
-
-// ==================================================
-// 12. IMAGE VALIDATION
-// ==================================================
-
-function detectImageExtAndMime(buf) {
-
-  if (
-    buf.length >= 3 &&
-    buf[0] === 0xff &&
-    buf[1] === 0xd8 &&
-    buf[2] === 0xff
-  ) {
-    return {
-      ext: "jpg",
-      mime: "image/jpeg"
-    };
-  }
-
-  if (
-    buf.length >= 8 &&
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47
-  ) {
-    return {
-      ext: "png",
-      mime: "image/png"
-    };
-  }
-
-  if (
-    buf.length >= 12 &&
-    buf.slice(0, 4).toString("ascii") === "RIFF" &&
-    buf.slice(8, 12).toString("ascii") === "WEBP"
-  ) {
-    return {
-      ext: "webp",
-      mime: "image/webp"
-    };
-  }
-
-  if (
-    buf.length >= 6 &&
-    (
-      buf.slice(0, 6).toString("ascii") === "GIF87a" ||
-      buf.slice(0, 6).toString("ascii") === "GIF89a"
-    )
-  ) {
-    return {
-      ext: "gif",
-      mime: "image/gif"
-    };
-  }
-
-  return null;
-}
-
-// ==================================================
-// 13. DOWNLOAD ORIGINAL TELEGRAM PHOTO
-// ==================================================
-
-async function downloadBestMsgMedia(
-  client,
-  bestMsg,
-  item
-) {
-
-  try {
-
-    const downloaded = await withTimeout(
-      client.downloadMedia(bestMsg, {}),
-      MEDIA_DOWNLOAD_TIMEOUT_MS,
-      `downloadMedia(post=${item.post_id || item.target_id})`
-    );
-
-    if (
-      !Buffer.isBuffer(downloaded) ||
-      downloaded.length === 0
-    ) {
-      return null;
-    }
-
-    if (downloaded.length > MAX_MEDIA_BYTES) {
-
-      log(
-        `Photo too large: ${downloaded.length} bytes.`
-      );
-
-      return null;
-    }
-
-    // Verify actual image format.
-
-    const imageInfo = detectImageExtAndMime(downloaded);
-
-    if (!imageInfo) {
-
-      log(
-        `Rejected non-image media for post ${item.post_id || item.target_id}.`
-      );
-
-      return null;
-    }
-
-    return downloaded;
-
-  } catch (err) {
-
-    const message = err && err.message
-      ? err.message
-      : String(err);
-
-    log(
-      `GramJS download error: ${message}`
-    );
-
-    if (
-      /timed out|disconnect|connection|flood wait/i.test(message)
-    ) {
-
-      if (/flood wait/i.test(message)) {
-        log("Telegram FloodWait detected. Avoiding aggressive reconnect.");
-      } else {
-        await getTelegramClient(true).catch(() => {});
-      }
-    }
-
-    return null;
-  }
-}
-
-// ==================================================
-// 14. FIND ORIGINAL CHANNEL PHOTO
-// ==================================================
-
-async function searchAndDownloadFromChannel(item) {
-
-  let client = await getTelegramClient(false);
-
-  // Queue channel username takes priority.
-  // CHANNEL environment variable remains fallback.
-
-  const channel =
-    item.channel_username ||
-    item.channel_id ||
-    CHANNEL;
-
-  const postTs = parsePostTimestamp(item);
-
-  let entity;
-
-  try {
-
-    entity = await client.getEntity(channel);
-
-  } catch (err) {
-
-    log(
-      `Cannot access channel ${channel}: ${err.message}`
-    );
-
-    return null;
-  }
-
-  const fetchOptions = {
-    limit: MESSAGE_SEARCH_LIMIT
-  };
-
-  // Telegram offsetDate returns messages before this date.
-  // Use a small margin after the original post date.
-
-  if (postTs) {
-
-    fetchOptions.offsetDate = postTs + 3600;
-  }
-
-  let messages = [];
-
-  try {
-
-    messages = await withTimeout(
-      client.getMessages(entity, fetchOptions),
-      20000,
-      `getMessages(post=${item.post_id || item.target_id})`
-    );
-
-  } catch (err) {
-
-    log(
-      `Channel search retry: ${err.message}`
-    );
-
-    if (/flood wait/i.test(err.message || "")) {
-      throw err;
-    }
-
-    client = await getTelegramClient(true);
-
-    entity = await client.getEntity(channel);
-
-    messages = await withTimeout(
-      client.getMessages(entity, fetchOptions),
-      20000,
-      "getMessages-retry"
-    );
-  }
-
-  const candidates = [];
-
-  for (const msg of messages || []) {
-
-    if (!msg || !isTelegramPhotoMessage(msg)) {
-      continue;
-    }
-
-    const text = getMessageText(msg);
-
-    const msgDate = Number(msg.date || 0);
-
-    const score = scoreChannelMessage(
-      text,
-      msgDate,
-      item
-    );
-
-    if (score >= MIN_MATCH_SCORE) {
-
-      candidates.push({
-        msg,
-        score,
-        msgId: msg.id,
-        date: msgDate,
-        text
-      });
-    }
-  }
-
-  candidates.sort(
-    (a, b) => b.score - a.score
-  );
-
-  if (candidates.length === 0) {
-
-    log(
-      `No matching photo found for post ${item.post_id || item.target_id}.`
-    );
-
-    return null;
-  }
-
-  const best = candidates[0];
-
-  const second = candidates[1];
-
-  // Avoid attaching an ambiguous photo to the wrong post.
-
-  if (
-    second &&
-    best.score - second.score < MIN_MATCH_GAP
-  ) {
-
-    log(
-      `Ambiguous match rejected. Top scores: ${best.score}, ${second.score}.`
-    );
-
-    return null;
-  }
-
-  log(
-    `Best Telegram photo match: message=${best.msgId}, score=${best.score}.`
-  );
-
-  const buffer = await downloadBestMsgMedia(
-    client,
-    best.msg,
-    item
-  );
-
-  if (!buffer) {
-    return null;
-  }
-
-  return {
-    buffer,
-
-    source: `telegram_channel(msgId=${best.msgId},score=${best.score})`,
-
-    messageId: best.msgId,
-
-    score: best.score
-  };
-}
-
-// ==================================================
-// 15. RECOVERY PROCESS
-// ==================================================
-
-async function recoverMediaForExpiredItem(item) {
-
-  // Try old URL first.
-  // This is useful when the URL is still temporarily valid.
-
-  let directUrl = item.old_url || "";
-
-  const wpMatch = directUrl.match(
-    /https?:\/\/i[0-3]\.wp\.com\/(api\.telegram\.org\/file\/bot[^"'\s<>?&]+)/i
-  );
-
-  if (wpMatch) {
-
-    directUrl = `https://${wpMatch[1]}`;
-  }
-
-  if (directUrl) {
-
-    const directBuffer = await downloadBuffer(
-      directUrl,
-      12000
-    );
-
-    if (directBuffer) {
-
-      const imageInfo = detectImageExtAndMime(
-        directBuffer
-      );
-
-      if (imageInfo) {
-
-        return {
-          buffer: directBuffer,
-          source: "direct_telegram_url"
-        };
-      }
-    }
-  }
-
-  // Direct URL failed.
-  // Search original channel message using MTProto.
-
-  const channelResult =
-    await searchAndDownloadFromChannel(item);
-
-  if (
-    channelResult &&
-    channelResult.buffer
-  ) {
-    return channelResult;
-  }
-
-  return null;
-}
-
-// ==================================================
-// 16. IMGBB UPLOAD
-// ==================================================
-
-async function uploadToImgBB(
-  imageBuffer,
-  postLabel = ""
-) {
-
-  const total = IMGBB_API_KEYS.length;
-
-  if (total === 0) {
-
-    log("No ImgBB API keys configured.");
-
-    return null;
-  }
-
-  if (
-    !Buffer.isBuffer(imageBuffer) ||
-    imageBuffer.length === 0 ||
-    imageBuffer.length > MAX_MEDIA_BYTES
-  ) {
-    return null;
-  }
-
-  const imageInfo = detectImageExtAndMime(
-    imageBuffer
-  );
-
-  if (!imageInfo) {
-    return null;
-  }
-
-  for (let attempt = 0; attempt < total; attempt++) {
-
-    const idx = (keyCursor + attempt) % total;
-
-    const apiKey = IMGBB_API_KEYS[idx];
-
-    const maskedKey =
-      `${apiKey.slice(0, 5)}...`;
-
+async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
     const controller = new AbortController();
 
-    const timer = setTimeout(
-      () => controller.abort(),
-      IMGBB_UPLOAD_TIMEOUT_MS
-    );
+    const timeout = setTimeout(() => {
+        controller.abort();
+    }, timeoutMs);
 
     try {
+        return await fetch(url, {
+            ...options,
+            signal: controller.signal
+        });
+    } finally {
+        clearTimeout(timeout);
+    }
+}
 
-      const formData = new FormData();
 
-      formData.append("key", apiKey);
+// ==========================================================================
+// 8. TELEGRAM CONNECTION
+// ==========================================================================
 
-      const blob = new Blob(
-        [imageBuffer],
+async function connectTelegram() {
+    log("Connecting to Telegram...");
+
+    const session = new StringSession(STRING_SESSION);
+
+    telegramClient = new TelegramClient(
+        session,
+        API_ID,
+        API_HASH,
         {
-          type: imageInfo.mime
+            connectionRetries: 5,
+            autoReconnect: true,
+            requestRetries: 3,
+            retryDelay: 2000
         }
-      );
+    );
 
-      formData.append(
-        "image",
-        blob,
-        `telegram_${Date.now()}.${imageInfo.ext}`
-      );
+    await telegramClient.connect();
 
-      const response = await fetch(
-        "https://api.imgbb.com/1/upload",
-        {
-          method: "POST",
-          body: formData,
-          signal: controller.signal
-        }
-      );
+    const authorized = await telegramClient.isUserAuthorized();
 
-      const rawText = await response.text();
+    if (!authorized) {
+        throw new Error(
+            "Telegram session is not authorized. Generate a valid STRING_SESSION."
+        );
+    }
 
-      let json = null;
+    const me = await telegramClient.getMe();
 
-      try {
-        json = JSON.parse(rawText);
-      } catch {
-        json = null;
-      }
+    log(
+        `Telegram connected successfully. Account ID: ${me.id}`
+    );
 
-      if (
-        response.ok &&
-        json &&
-        json.success &&
-        json.data &&
-        json.data.url
-      ) {
+    log(
+        "Session is authorized. Original Telegram posts can now be searched."
+    );
+}
 
-        keyCursor = (idx + 1) % total;
 
-        log(
-          `ImgBB upload successful ${postLabel}.`
+// ==========================================================================
+// 9. NORMALIZATION HELPERS
+// ==========================================================================
+
+function normalizeText(value) {
+    return String(value || "")
+        .toLowerCase()
+        .replace(/https?:\/\/\S+/gi, " ")
+        .replace(/[^\p{L}\p{N}\s]/gu, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function extractWords(value) {
+    return normalizeText(value)
+        .split(" ")
+        .filter(word => word.length >= 3);
+}
+
+function uniqueArray(items) {
+    return [...new Set(items)];
+}
+
+function extractUrls(value) {
+    const matches = String(value || "").match(
+        /https?:\/\/[^\s<>"')\]]+/gi
+    );
+
+    return matches || [];
+}
+
+function normalizeUrl(value) {
+    try {
+        const url = new URL(value);
+
+        url.hash = "";
+
+        return url.hostname
+            .toLowerCase()
+            .replace(/^www\./, "") +
+            url.pathname.replace(/\/+$/, "") +
+            url.search;
+    } catch {
+        return String(value || "")
+            .toLowerCase()
+            .trim()
+            .replace(/\/+$/, "");
+    }
+}
+
+function extractNumbers(value) {
+    return uniqueArray(
+        String(value || "").match(/\d+(?:\.\d+)?/g) || []
+    );
+}
+
+function getMessageText(message) {
+    if (!message) return "";
+
+    return String(
+        message.message ||
+        message.text ||
+        ""
+    );
+}
+
+function getMessageDate(message) {
+    if (!message || !message.date) return null;
+
+    const date = Number(message.date);
+
+    if (!Number.isFinite(date)) return null;
+
+    return date;
+}
+
+
+// ==========================================================================
+// 10. QUEUE ITEM HELPERS
+// ==========================================================================
+
+function getQueueText(item) {
+    return [
+        item.source_text,
+        item.search_query,
+        item.post_title,
+        item.title,
+        item.caption,
+        item.first_link,
+        item.product_url,
+        item.old_url
+    ]
+        .filter(Boolean)
+        .join(" ");
+}
+
+function getQueueUrls(item) {
+    const source = [
+        item.source_text,
+        item.search_query,
+        item.first_link,
+        item.product_url,
+        item.related_links
+    ]
+        .filter(Boolean)
+        .join(" ");
+
+    let urls = extractUrls(source);
+
+    if (Array.isArray(item.related_links)) {
+        urls = urls.concat(
+            item.related_links.filter(
+                value => typeof value === "string"
+            )
+        );
+    }
+
+    return uniqueArray(
+        urls.map(normalizeUrl).filter(Boolean)
+    );
+}
+
+function getQueueNumbers(item) {
+    const source = [
+        item.source_text,
+        item.search_query,
+        item.post_title,
+        item.title,
+        item.numbers
+    ]
+        .filter(Boolean)
+        .join(" ");
+
+    return extractNumbers(source);
+}
+
+function getTargetTimestamp(item) {
+    const possibleDates = [
+        item.message_date,
+        item.post_date,
+        item.date,
+        item.created_at
+    ];
+
+    for (const value of possibleDates) {
+        if (!value) continue;
+
+        const timestamp = Math.floor(
+            new Date(value).getTime() / 1000
         );
 
-        return json.data.url;
-      }
-
-      log(
-        `ImgBB key #${idx} (${maskedKey}) failed HTTP ${response.status}: ${rawText.slice(0, 120)}`
-      );
-
-    } catch (err) {
-
-      log(
-        `ImgBB key #${idx} (${maskedKey}) error: ${err.message}`
-      );
-
-    } finally {
-
-      clearTimeout(timer);
+        if (Number.isFinite(timestamp) && timestamp > 0) {
+            return timestamp;
+        }
     }
-  }
 
-  return null;
+    return null;
 }
 
-// ==================================================
-// 17. PHP UPDATE CALLBACK
-// ==================================================
 
-async function sendUpdateCallback(payload) {
+// ==========================================================================
+// 11. TELEGRAM CHANNEL RESOLUTION
+// ==========================================================================
 
-  if (!PHP_SECRET) {
-    throw new Error("PHP_SECRET is missing.");
-  }
+async function resolveChannel(item) {
+    const channelReference =
+        item.channel_username ||
+        item.channel_id ||
+        CHANNEL;
 
-  const form = new URLSearchParams({
-    action: "update_url",
+    if (!channelReference) {
+        throw new Error(
+            "Channel username/ID is missing in queue item and CHANNEL setting."
+        );
+    }
 
-    secret: PHP_SECRET,
+    log(`Resolving Telegram channel: ${channelReference}`);
 
-    target: payload.target,
-
-    target_id: String(payload.target_id),
-
-    old_url: payload.old_url,
-
-    new_url: payload.new_url || "",
-
-    skip_reason: ""
-  });
-
-  const result = await fetchJson(
-    PHP_ENDPOINT,
-    {
-      method: "POST",
-
-      headers: {
-        "Content-Type":
-          "application/x-www-form-urlencoded"
-      },
-
-      body: form
-    },
-    30000
-  );
-
-  if (
-    result.status !== 200 ||
-    !result.data ||
-    !result.data.ok
-  ) {
-
-    log(
-      `PHP callback failed HTTP ${result.status}: ${result.raw.slice(0, 200)}`
-    );
-
-    return false;
-  }
-
-  // The PHP endpoint returns success when the URL was updated
-  // or when the URL was already updated.
-
-  return Boolean(
-    result.data.success ||
-    result.data.updated ||
-    result.data.already_updated
-  );
+    return await telegramClient.getEntity(channelReference);
 }
 
-// ==================================================
-// 18. PHP QUEUE FETCH
-// ==================================================
 
-async function fetchExpiredQueue() {
+// ==========================================================================
+// 12. PHOTO MESSAGE VALIDATION
+// ==========================================================================
 
-  if (!PHP_SECRET) {
-    throw new Error("PHP_SECRET is missing.");
-  }
+function isTelegramPhotoMessage(message) {
+    if (!message) return false;
 
-  const url = new URL(PHP_ENDPOINT);
+    // Do not recover video, documents, animations or other media.
+    if (message.photo) {
+        return true;
+    }
 
-  url.searchParams.set("action", "get_expired");
+    const media = message.media;
 
-  url.searchParams.set("secret", PHP_SECRET);
+    if (!media) return false;
 
-  url.searchParams.set(
-    "limit",
-    String(EXPIRED_BATCH_LIMIT)
-  );
+    const className =
+        media.className ||
+        media.constructor?.name ||
+        "";
 
-  const result = await fetchJson(
-    url.toString(),
-    {},
-    20000
-  );
-
-  if (
-    result.status !== 200 ||
-    !result.data ||
-    !result.data.ok
-  ) {
-
-    throw new Error(
-      `get_expired failed HTTP ${result.status}: ${result.raw.slice(0, 200)}`
-    );
-  }
-
-  return result.data;
+    return className === "MessageMediaPhoto";
 }
 
-// ==================================================
-// 19. RETRY COOLDOWN
-// ==================================================
 
-function isCoolingDown(item) {
+// ==========================================================================
+// 13. MATCH SCORING
+// ==========================================================================
 
-  const key = itemKey(item);
+function calculateMatchScore(message, item) {
+    const messageText = getMessageText(message);
 
-  const record = retryCache.get(key);
+    const queueText = getQueueText(item);
 
-  if (!record) {
-    return false;
-  }
+    const messageNormalized = normalizeText(messageText);
+    const queueNormalized = normalizeText(queueText);
 
-  if (Date.now() >= record.nextRetry) {
+    const queueWords = uniqueArray(
+        extractWords(queueNormalized)
+    );
 
-    retryCache.delete(key);
+    const messageWords = new Set(
+        extractWords(messageNormalized)
+    );
 
-    return false;
-  }
+    let score = 0;
 
-  return true;
+    // Caption keyword matching
+    let matchedWords = 0;
+
+    for (const word of queueWords) {
+        if (messageWords.has(word)) {
+            matchedWords++;
+        }
+    }
+
+    if (queueWords.length > 0) {
+        const ratio = matchedWords / queueWords.length;
+
+        score += Math.round(ratio * 45);
+    }
+
+    // Important title/search phrase matching
+    if (
+        queueNormalized.length > 10 &&
+        messageNormalized.includes(
+            queueNormalized.substring(0, Math.min(35, queueNormalized.length))
+        )
+    ) {
+        score += 15;
+    }
+
+    // URL matching
+    const queueUrls = getQueueUrls(item);
+
+    const messageUrls = extractUrls(messageText)
+        .map(normalizeUrl);
+
+    for (const url of queueUrls) {
+        if (messageUrls.includes(url)) {
+            score += 30;
+            break;
+        }
+    }
+
+    // Number matching
+    const queueNumbers = getQueueNumbers(item);
+
+    const messageNumbers = extractNumbers(messageText);
+
+    let matchedNumbers = 0;
+
+    for (const number of queueNumbers) {
+        if (messageNumbers.includes(number)) {
+            matchedNumbers++;
+        }
+    }
+
+    if (queueNumbers.length > 0) {
+        score += Math.min(
+            15,
+            Math.round(
+                (matchedNumbers / queueNumbers.length) * 15
+            )
+        );
+    }
+
+    // Date proximity
+    const targetTimestamp = getTargetTimestamp(item);
+    const messageTimestamp = getMessageDate(message);
+
+    if (targetTimestamp && messageTimestamp) {
+        const differenceHours =
+            Math.abs(targetTimestamp - messageTimestamp) / 3600;
+
+        if (differenceHours <= 1) {
+            score += 25;
+        } else if (differenceHours <= 6) {
+            score += 20;
+        } else if (differenceHours <= 24) {
+            score += 15;
+        } else if (differenceHours <= 72) {
+            score += 8;
+        } else if (differenceHours <= 168) {
+            score += 3;
+        }
+    }
+
+    return {
+        score,
+        matchedWords,
+        totalWords: queueWords.length,
+        messageText
+    };
 }
 
-function recordFailure(item, reason) {
 
-  const key = itemKey(item);
+// ==========================================================================
+// 14. SEARCH TELEGRAM MESSAGES
+// ==========================================================================
 
-  const previous = retryCache.get(key);
+async function getTelegramMessages(entity, item) {
+    const messages = new Map();
 
-  const attempts = previous
-    ? previous.attempts + 1
-    : 1;
+    // Search latest messages.
+    try {
+        const latestMessages = await telegramClient.getMessages(
+            entity,
+            {
+                limit: MESSAGE_SEARCH_LIMIT
+            }
+        );
 
-  const delay = Math.min(
-    RETRY_COOLDOWN_MS * Math.pow(2, attempts - 1),
-    60 * 60 * 1000
-  );
+        for (const message of latestMessages) {
+            if (message && message.id) {
+                messages.set(message.id, message);
+            }
+        }
 
-  retryCache.set(key, {
-    attempts,
-    nextRetry: Date.now() + delay,
-    reason
-  });
+        log(
+            `Latest message search returned ${latestMessages.length} messages.`
+        );
+    } catch (error) {
+        log("Latest message search failed:", error.message);
+    }
 
-  log(
-    `Recovery failed. Attempt=${attempts}/${MAX_RETRY_ATTEMPTS}. Next retry in ${Math.round(delay / 60000)} minutes.`
-  );
+    // Search around the original post date.
+    const targetTimestamp = getTargetTimestamp(item);
 
-  if (attempts >= MAX_RETRY_ATTEMPTS) {
+    if (targetTimestamp) {
+        try {
+            const aroundDate = await telegramClient.getMessages(
+                entity,
+                {
+                    limit: MESSAGE_SEARCH_LIMIT,
+                    offsetDate: targetTimestamp + 86400
+                }
+            );
 
-    log(
-      `Maximum in-memory retry count reached for ${key}.`
-    );
-  }
+            for (const message of aroundDate) {
+                if (message && message.id) {
+                    messages.set(message.id, message);
+                }
+            }
+
+            log(
+                `Date-based search returned ${aroundDate.length} messages.`
+            );
+        } catch (error) {
+            log("Date-based message search failed:", error.message);
+        }
+    }
+
+    return [...messages.values()];
 }
 
-function recordSuccess(item) {
 
-  retryCache.delete(itemKey(item));
-}
+// ==========================================================================
+// 15. FIND BEST MATCH
+// ==========================================================================
 
-// ==================================================
-// 20. PROCESS ONE QUEUE ITEM
-// ==================================================
+async function findBestPhotoMessage(item) {
+    const entity = await resolveChannel(item);
 
-async function processOneItem(item) {
+    const messages = await getTelegramMessages(entity, item);
 
-  const postTag =
-    `[post ${item.post_id || item.target_id}]`;
+    if (!messages.length) {
+        log("No Telegram messages found for this queue item.");
+        return null;
+    }
 
-  const key = itemKey(item);
-
-  if (isCoolingDown(item)) {
-
-    log(
-      `Cooldown active ${postTag}.`
+    const photoMessages = messages.filter(
+        isTelegramPhotoMessage
     );
 
-    return;
-  }
+    if (!photoMessages.length) {
+        log("No photo messages found in the searched messages.");
+        return null;
+    }
 
-  const record = retryCache.get(key);
+    const scored = photoMessages.map(message => {
+        const result = calculateMatchScore(message, item);
 
-  if (
-    record &&
-    record.attempts >= MAX_RETRY_ATTEMPTS
-  ) {
-
-    return;
-  }
-
-  log(
-    `Starting photo recovery ${postTag} | query="${item.search_query || ""}"`
-  );
-
-  // Step 1: Find and download original photo.
-
-  let recovered;
-
-  try {
-
-    recovered = await recoverMediaForExpiredItem(item);
-
-  } catch (err) {
-
-    recordFailure(item, err.message);
-
-    log(
-      `Telegram recovery error ${postTag}: ${err.message}`
-    );
-
-    return;
-  }
-
-  if (
-    !recovered ||
-    !recovered.buffer
-  ) {
-
-    recordFailure(
-      item,
-      "original_photo_not_found"
-    );
-
-    log(
-      `Photo not found ${postTag}. Queue item retained for retry.`
-    );
-
-    // IMPORTANT:
-    // Do not send skip_reason here.
-    // PHP would remove the item from the queue.
-
-    return;
-  }
-
-  log(
-    `PHOTO_FOUND ${postTag} source=${recovered.source} bytes=${recovered.buffer.length}`
-  );
-
-  // Step 2: Upload recovered photo to ImgBB.
-
-  const newImgbbUrl = await uploadToImgBB(
-    recovered.buffer,
-    postTag
-  );
-
-  if (!newImgbbUrl) {
-
-    recordFailure(
-      item,
-      "imgbb_upload_failed"
-    );
-
-    log(
-      `ImgBB upload failed ${postTag}. Queue item retained.`
-    );
-
-    return;
-  }
-
-  // Step 3: Update existing WordPress post/meta.
-
-  let callbackSuccess = false;
-
-  try {
-
-    callbackSuccess = await sendUpdateCallback({
-      target: item.target,
-
-      target_id: item.target_id,
-
-      old_url: item.old_url,
-
-      new_url: newImgbbUrl
+        return {
+            message,
+            ...result
+        };
     });
 
-  } catch (err) {
+    scored.sort((a, b) => b.score - a.score);
 
-    log(
-      `WordPress update error ${postTag}: ${err.message}`
-    );
-  }
+    const best = scored[0];
+    const second = scored[1];
 
-  if (!callbackSuccess) {
+    log("Best Telegram photo match:", {
+        messageId: best.message.id,
+        score: best.score,
+        matchedWords: best.matchedWords,
+        totalWords: best.totalWords
+    });
 
-    recordFailure(
-      item,
-      "wordpress_update_failed"
-    );
+    if (second) {
+        log("Second best match:", {
+            messageId: second.message.id,
+            score: second.score
+        });
+    }
 
-    log(
-      `WordPress update not confirmed ${postTag}.`
-    );
+    if (best.score < MIN_MATCH_SCORE) {
+        log(
+            `Match rejected. Score ${best.score} is below minimum ${MIN_MATCH_SCORE}.`
+        );
 
-    return;
-  }
+        return null;
+    }
 
-  recordSuccess(item);
+    if (
+        second &&
+        best.score - second.score < MIN_MATCH_GAP
+    ) {
+        log(
+            `Match rejected because the top two results are too close.`
+        );
 
-  log(
-    `RECOVERY_SUCCESS ${postTag} source=${recovered.source} new_url=${newImgbbUrl}`
-  );
+        return null;
+    }
+
+    return best.message;
 }
 
-// ==================================================
-// 21. PROCESS QUEUE
-// ==================================================
 
-async function processQueueOnce() {
+// ==========================================================================
+// 16. IMAGE BUFFER VALIDATION
+// ==========================================================================
 
-  if (workerBusy) {
-    return;
-  }
+function isValidImageBuffer(buffer) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 12) {
+        return false;
+    }
 
-  workerBusy = true;
+    // JPEG
+    if (
+        buffer[0] === 0xff &&
+        buffer[1] === 0xd8 &&
+        buffer[2] === 0xff
+    ) {
+        return true;
+    }
 
-  try {
+    // PNG
+    if (
+        buffer.subarray(0, 8).equals(
+            Buffer.from([
+                0x89, 0x50, 0x4e, 0x47,
+                0x0d, 0x0a, 0x1a, 0x0a
+            ])
+        )
+    ) {
+        return true;
+    }
 
-    const data = await fetchExpiredQueue();
+    // WEBP
+    if (
+        buffer.toString("ascii", 0, 4) === "RIFF" &&
+        buffer.toString("ascii", 8, 12) === "WEBP"
+    ) {
+        return true;
+    }
+
+    // GIF
+    const gifHeader = buffer.toString("ascii", 0, 6);
+
+    if (
+        gifHeader === "GIF87a" ||
+        gifHeader === "GIF89a"
+    ) {
+        return true;
+    }
+
+    return false;
+}
+
+
+// ==========================================================================
+// 17. DOWNLOAD TELEGRAM PHOTO
+// ==========================================================================
+
+async function downloadTelegramPhoto(message) {
+    log(`Downloading Telegram photo. Message ID: ${message.id}`);
+
+    const mediaBuffer = await withTimeout(
+        telegramClient.downloadMedia(message, {
+            workers: 2
+        }),
+        MEDIA_DOWNLOAD_TIMEOUT_MS,
+        "Telegram photo download timed out"
+    );
+
+    if (!mediaBuffer) {
+        throw new Error("Telegram returned an empty media buffer.");
+    }
+
+    const buffer = Buffer.isBuffer(mediaBuffer)
+        ? mediaBuffer
+        : Buffer.from(mediaBuffer);
+
+    if (buffer.length === 0) {
+        throw new Error("Downloaded photo is empty.");
+    }
+
+    if (buffer.length > MAX_MEDIA_BYTES) {
+        throw new Error(
+            `Photo too large: ${buffer.length} bytes. Limit: ${MAX_MEDIA_BYTES}`
+        );
+    }
+
+    if (!isValidImageBuffer(buffer)) {
+        throw new Error(
+            "Downloaded file is not a supported image format."
+        );
+    }
+
+    log(
+        `Photo downloaded successfully. Size: ${buffer.length} bytes`
+    );
+
+    return buffer;
+}
+
+
+// ==========================================================================
+// 18. IMGBB UPLOAD
+// ==========================================================================
+
+function getNextImgBBKey() {
+    if (!VALID_IMGBB_API_KEYS.length) {
+        throw new Error("No valid ImgBB API keys are configured.");
+    }
+
+    const key =
+        VALID_IMGBB_API_KEYS[
+            imgBBKeyIndex % VALID_IMGBB_API_KEYS.length
+        ];
+
+    imgBBKeyIndex++;
+
+    return key;
+}
+
+async function uploadToImgBB(buffer) {
+    if (!Buffer.isBuffer(buffer)) {
+        throw new Error("ImgBB upload requires a Buffer.");
+    }
+
+    const totalKeys = VALID_IMGBB_API_KEYS.length;
+
+    let lastError = null;
+
+    for (let attempt = 0; attempt < totalKeys; attempt++) {
+        const apiKey = getNextImgBBKey();
+
+        try {
+            log(
+                `Uploading photo to ImgBB. Key attempt ${attempt + 1}/${totalKeys}`
+            );
+
+            const formData = new FormData();
+
+            formData.append(
+                "image",
+                new Blob([buffer], {
+                    type: "application/octet-stream"
+                }),
+                "telegram-photo.jpg"
+            );
+
+            const endpoint =
+                "https://api.imgbb.com/1/upload?key=" +
+                encodeURIComponent(apiKey);
+
+            const response = await fetchWithTimeout(
+                endpoint,
+                {
+                    method: "POST",
+                    body: formData
+                },
+                IMGBB_UPLOAD_TIMEOUT_MS
+            );
+
+            const responseText = await response.text();
+
+            let data;
+
+            try {
+                data = JSON.parse(responseText);
+            } catch {
+                throw new Error(
+                    "ImgBB returned invalid JSON: " +
+                    responseText.substring(0, 200)
+                );
+            }
+
+            if (
+                response.ok &&
+                data.success &&
+                data.data &&
+                data.data.url
+            ) {
+                log("ImgBB upload successful.");
+
+                return data.data.url;
+            }
+
+            const apiError =
+                data.error?.message ||
+                data.status_txt ||
+                `HTTP ${response.status}`;
+
+            throw new Error(`ImgBB upload failed: ${apiError}`);
+        } catch (error) {
+            lastError = error;
+
+            log(
+                `ImgBB key attempt ${attempt + 1} failed:`,
+                error.message
+            );
+        }
+    }
+
+    throw new Error(
+        "All ImgBB API keys failed. Last error: " +
+        (lastError?.message || "Unknown error")
+    );
+}
+
+
+// ==========================================================================
+// 19. PHP QUEUE API
+// ==========================================================================
+
+async function fetchExpiredQueue() {
+    const formData = new URLSearchParams();
+
+    formData.set("action", "get_expired");
+    formData.set("secret", PHP_SECRET);
+    formData.set(
+        "limit",
+        String(EXPIRED_BATCH_LIMIT)
+    );
+
+    const response = await fetchWithTimeout(
+        PHP_ENDPOINT,
+        {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded"
+            },
+            body: formData.toString()
+        },
+        REQUEST_TIMEOUT_MS
+    );
+
+    const responseText = await response.text();
+
+    let data;
+
+    try {
+        data = JSON.parse(responseText);
+    } catch {
+        throw new Error(
+            "PHP queue API returned invalid JSON: " +
+            responseText.substring(0, 300)
+        );
+    }
+
+    if (!response.ok) {
+        throw new Error(
+            `PHP queue API HTTP error: ${response.status}`
+        );
+    }
+
+    if (!data || data.ok === false || data.success === false) {
+        throw new Error(
+            data?.error ||
+            data?.message ||
+            "PHP queue API returned an error."
+        );
+    }
 
     const items = Array.isArray(data.items)
-      ? data.items
-      : [];
-
-    if (items.length === 0) {
-
-      log(
-        `Queue empty. Waiting ${LOOP_DELAY_MS}ms.`
-      );
-
-      return;
-    }
+        ? data.items
+        : [];
 
     log(
-      `Queue fetched: ${items.length} items | Total=${data.total_queued}`
+        `Queue received. Pending count: ${data.pending_count ?? "unknown"}. Items: ${items.length}`
     );
 
-    let processed = 0;
-
-    for (const item of items) {
-
-      if (!item.old_url || !item.target || !item.target_id) {
-
-        log("Invalid queue item ignored.");
-
-        continue;
-      }
-
-      if (isCoolingDown(item)) {
-        continue;
-      }
-
-      await processOneItem(item);
-
-      processed++;
-
-      await sleep(1000);
-    }
-
-    if (processed === 0) {
-
-      log(
-        "All fetched items are in retry cooldown."
-      );
-    }
-
-  } finally {
-
-    workerBusy = false;
-  }
+    return items;
 }
 
-// ==================================================
-// 22. HEALTH SERVER
-// ==================================================
+
+// ==========================================================================
+// 20. UPDATE WORDPRESS URL THROUGH PHP
+// ==========================================================================
+
+async function sendUpdateCallback(item, newUrl) {
+    const formData = new URLSearchParams();
+
+    formData.set("action", "update_url");
+    formData.set("secret", PHP_SECRET);
+
+    formData.set(
+        "target",
+        String(item.target || "post")
+    );
+
+    formData.set(
+        "target_id",
+        String(item.target_id || item.post_id || "")
+    );
+
+    formData.set(
+        "old_url",
+        String(item.old_url || "")
+    );
+
+    formData.set(
+        "new_url",
+        String(newUrl)
+    );
+
+    // Do not send skip_reason for normal recovery failures.
+    // PHP may remove the queue item when skip_reason is supplied.
+
+    const response = await fetchWithTimeout(
+        PHP_ENDPOINT,
+        {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded"
+            },
+            body: formData.toString()
+        },
+        REQUEST_TIMEOUT_MS
+    );
+
+    const responseText = await response.text();
+
+    let data;
+
+    try {
+        data = JSON.parse(responseText);
+    } catch {
+        throw new Error(
+            "PHP update API returned invalid JSON: " +
+            responseText.substring(0, 300)
+        );
+    }
+
+    if (!response.ok) {
+        throw new Error(
+            `PHP update HTTP error: ${response.status}`
+        );
+    }
+
+    // PHP versions may return updated or already_updated.
+    // Do not treat ok:true alone as proof that a URL was replaced.
+    const updateConfirmed =
+        data.success === true ||
+        data.updated === true ||
+        data.already_updated === true;
+
+    if (!updateConfirmed) {
+        throw new Error(
+            data.error ||
+            data.message ||
+            "PHP did not confirm that the URL was updated."
+        );
+    }
+
+    log("WordPress URL update confirmed.", {
+        target: item.target,
+        target_id: item.target_id || item.post_id
+    });
+
+    return data;
+}
+
+
+// ==========================================================================
+// 21. RETRY CONTROL
+// ==========================================================================
+
+function getQueueItemKey(item) {
+    return [
+        item.target || "",
+        item.target_id || item.post_id || "",
+        item.old_url || ""
+    ].join("|");
+}
+
+function canRetry(item) {
+    const key = getQueueItemKey(item);
+    const previous = retryCache.get(key);
+
+    if (!previous) {
+        return true;
+    }
+
+    if (previous.attempts >= MAX_RETRY_ATTEMPTS) {
+        const elapsed = Date.now() - previous.lastAttempt;
+
+        // Allow a new retry cycle after the cooldown.
+        if (elapsed >= RETRY_COOLDOWN_MS) {
+            retryCache.delete(key);
+            return true;
+        }
+
+        return false;
+    }
+
+    const elapsed = Date.now() - previous.lastAttempt;
+
+    return elapsed >= RETRY_COOLDOWN_MS;
+}
+
+function recordRetry(item) {
+    const key = getQueueItemKey(item);
+
+    const previous = retryCache.get(key) || {
+        attempts: 0,
+        lastAttempt: 0
+    };
+
+    retryCache.set(key, {
+        attempts: previous.attempts + 1,
+        lastAttempt: Date.now()
+    });
+}
+
+function clearRetry(item) {
+    retryCache.delete(getQueueItemKey(item));
+}
+
+
+// ==========================================================================
+// 22. PROCESS ONE QUEUE ITEM
+// ==========================================================================
+
+async function processQueueItem(item) {
+    if (!item || !item.old_url) {
+        log("Skipping invalid queue item.");
+        return;
+    }
+
+    const itemKey = getQueueItemKey(item);
+
+    log("-----------------------------------------------");
+    log("Processing expired photo queue item:", {
+        target: item.target,
+        target_id: item.target_id || item.post_id,
+        post_title: item.post_title || item.title || "",
+        old_url: item.old_url
+    });
+
+    if (!canRetry(item)) {
+        log("Retry cooldown active. Item postponed:", itemKey);
+        return;
+    }
+
+    try {
+        // This worker only handles photo recovery.
+        const mediaType = String(
+            item.media_type || item.type || "photo"
+        ).toLowerCase();
+
+        if (
+            mediaType &&
+            !["photo", "image", "telegram_photo"].includes(mediaType)
+        ) {
+            log(
+                `Unsupported media type "${mediaType}". Item left in queue.`
+            );
+
+            return;
+        }
+
+        // Find the matching original Telegram photo.
+        const message = await findBestPhotoMessage(item);
+
+        if (!message) {
+            recordRetry(item);
+
+            log(
+                "Original photo not confidently found. Queue item remains pending."
+            );
+
+            return;
+        }
+
+        // Download the original photo.
+        const imageBuffer = await downloadTelegramPhoto(message);
+
+        // Upload to ImgBB.
+        const newUrl = await uploadToImgBB(imageBuffer);
+
+        if (!newUrl) {
+            throw new Error("ImgBB did not return a new image URL.");
+        }
+
+        // Replace the URL in the existing WordPress post/meta.
+        const updateResult = await sendUpdateCallback(
+            item,
+            newUrl
+        );
+
+        clearRetry(item);
+
+        log("RECOVERY SUCCESSFUL", {
+            message_id: message.id,
+            old_url: item.old_url,
+            new_url: newUrl,
+            update_result: updateResult
+        });
+    } catch (error) {
+        recordRetry(item);
+
+        log(
+            "Queue item processing failed. Item remains available for retry:",
+            error.stack || error.message
+        );
+    }
+}
+
+
+// ==========================================================================
+// 23. MAIN WORKER LOOP
+// ==========================================================================
+
+async function runWorkerCycle() {
+    if (workerRunning || shuttingDown) {
+        return;
+    }
+
+    workerRunning = true;
+
+    try {
+        if (
+            !telegramClient ||
+            !telegramClient.connected
+        ) {
+            log("Telegram client disconnected. Reconnecting...");
+
+            await connectTelegram();
+        }
+
+        const items = await fetchExpiredQueue();
+
+        if (!items.length) {
+            log("No pending expired photos found.");
+            return;
+        }
+
+        for (const item of items) {
+            if (shuttingDown) break;
+
+            await processQueueItem(item);
+
+            await sleep(LOOP_DELAY_MS);
+        }
+    } catch (error) {
+        log(
+            "Worker cycle error:",
+            error.stack || error.message
+        );
+    } finally {
+        workerRunning = false;
+    }
+}
+
+
+// ==========================================================================
+// 24. START WORKER
+// ==========================================================================
+
+async function startWorker() {
+    validateConfiguration();
+
+    await connectTelegram();
+
+    log("LDT Photo Recovery Worker started.");
+
+    // Start first cycle immediately.
+    runWorkerCycle();
+
+    // Continue checking PHP queue.
+    setInterval(() => {
+        runWorkerCycle();
+    }, LOOP_DELAY_MS * 4);
+}
+
+
+// ==========================================================================
+// 25. HEALTH CHECK SERVER
+// ==========================================================================
 
 const server = http.createServer((req, res) => {
+    if (req.url === "/health" || req.url === "/") {
+        const body = {
+            ok: true,
+            service: "LDT Telegram Photo Recovery Worker",
+            telegram_connected: Boolean(
+                telegramClient && telegramClient.connected
+            ),
+            worker_running: workerRunning,
+            timestamp: new Date().toISOString()
+        };
 
-  const pathname = new URL(
-    req.url,
-    `http://${req.headers.host || "localhost"}`
-  ).pathname;
+        res.writeHead(200, {
+            "Content-Type": "application/json"
+        });
 
-  if (pathname === "/health") {
+        res.end(JSON.stringify(body));
+        return;
+    }
 
-    res.writeHead(200, {
-      "Content-Type": "application/json"
+    res.writeHead(404, {
+        "Content-Type": "application/json"
     });
 
     res.end(
-      JSON.stringify({
-        ok: true,
-        service: "telegram-photo-recovery",
-        telegram_connected: Boolean(
-          clientInstance && clientInstance.connected
-        ),
-        worker_busy: workerBusy,
-        time: new Date().toISOString()
-      })
+        JSON.stringify({
+            ok: false,
+            error: "Not found"
+        })
     );
-
-    return;
-  }
-
-  res.writeHead(200, {
-    "Content-Type": "text/plain; charset=utf-8"
-  });
-
-  res.end(
-    "Telegram Photo Recovery Worker Running\n"
-  );
 });
 
-// ==================================================
-// 23. MAIN LOOP
-// ==================================================
 
-async function startLoop() {
-
-  log("Telegram Photo Recovery Worker started.");
-
-  log(`Channel fallback: ${CHANNEL}`);
-
-  log(`PHP endpoint: ${PHP_ENDPOINT}`);
-
-  log(`Batch limit: ${EXPIRED_BATCH_LIMIT}`);
-
-  log(`Maximum photo size: ${MAX_MEDIA_BYTES} bytes`);
-
-  log(`ImgBB keys configured: ${IMGBB_API_KEYS.length}`);
-
-  while (true) {
-
-    try {
-
-      await processQueueOnce();
-
-    } catch (err) {
-
-      log(
-        `Main loop error: ${err.message || err}`
-      );
-
-      if (
-        /disconnect|connection|socket/i.test(
-          err.message || ""
-        )
-      ) {
-
-        await getTelegramClient(true).catch(
-          (e) => log(`Reconnect failed: ${e.message}`)
-        );
-      }
-    }
-
-    await sleep(LOOP_DELAY_MS);
-  }
-}
-
-// ==================================================
-// 24. START SERVER AND WORKER
-// ==================================================
-
-server.listen(PORT, "0.0.0.0", () => {
-
-  log(`HTTP server listening on port ${PORT}`);
-
-  startLoop().catch((err) => {
-    log(`Worker stopped: ${err.message}`);
-  });
-});
-
-// ==================================================
-// 25. GRACEFUL SHUTDOWN
-// ==================================================
+// ==========================================================================
+// 26. GRACEFUL SHUTDOWN
+// ==========================================================================
 
 async function shutdown(signal) {
+    if (shuttingDown) return;
 
-  log(`${signal} received. Shutting down.`);
+    shuttingDown = true;
 
-  try {
+    log(`${signal} received. Shutting down worker...`);
 
-    server.close();
+    try {
+        server.close();
 
-    if (clientInstance) {
-      await clientInstance.disconnect();
+        if (telegramClient) {
+            await telegramClient.disconnect();
+        }
+    } catch (error) {
+        log("Shutdown error:", error.message);
     }
 
-  } catch (err) {
-
-    log(`Shutdown error: ${err.message}`);
-  }
-
-  process.exit(0);
+    process.exit(0);
 }
 
 process.on("SIGTERM", () => shutdown("SIGTERM"));
-
 process.on("SIGINT", () => shutdown("SIGINT"));
+
+
+// ==========================================================================
+// 27. START HTTP SERVER AND WORKER
+// ==========================================================================
+
+server.listen(PORT, "0.0.0.0", async () => {
+    log(`Health server listening on port ${PORT}`);
+
+    try {
+        await startWorker();
+    } catch (error) {
+        log(
+            "Worker startup failed:",
+            error.stack || error.message
+        );
+
+        process.exit(1);
+    }
+});
