@@ -79,7 +79,7 @@ const IMGBB_API_KEYS = [
 const MIN_MATCH_SCORE = 35;
 const MIN_MATCH_GAP = 12;
 
-const MESSAGE_SEARCH_LIMIT = 100;
+const MESSAGE_SEARCH_LIMIT = 300;
 
 const RETRY_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_RETRY_ATTEMPTS = 5;
@@ -311,6 +311,71 @@ function normalizeUrl(value) {
     }
 }
 
+// The first product URL in the source caption is the primary identity key.
+// Telegram Bot API file URLs are image URLs, not product links, so exclude them.
+function isExpiredTelegramFileUrl(value) {
+    try {
+        const url = new URL(value);
+        return /(^|\.)api\.telegram\.org$/i.test(url.hostname) &&
+            url.pathname.includes("/file/bot");
+    } catch {
+        return false;
+    }
+}
+
+function getPrimaryProductUrl(item) {
+    const candidates = [];
+
+    if (typeof item.first_link === "string" && item.first_link.trim()) {
+        candidates.push(...extractUrls(item.first_link));
+        if (/^https?:\/\//i.test(item.first_link.trim())) {
+            candidates.unshift(item.first_link.trim());
+        }
+    }
+
+    // Preserve source caption order: the first URL in the original caption wins.
+    for (const field of [item.source_text, item.caption, item.search_query]) {
+        if (typeof field === "string" && field.trim()) {
+            candidates.push(...extractUrls(field));
+        }
+    }
+
+    if (typeof item.product_url === "string" && item.product_url.trim()) {
+        candidates.push(...extractUrls(item.product_url));
+        if (/^https?:\/\//i.test(item.product_url.trim())) {
+            candidates.push(item.product_url.trim());
+        }
+    }
+
+    const oldUrl = normalizeUrl(item.old_url || "");
+    for (const candidate of candidates) {
+        const cleaned = String(candidate).replace(/[.,;!?]+$/, "");
+        const normalized = normalizeUrl(cleaned);
+        if (!normalized || normalized === oldUrl || isExpiredTelegramFileUrl(cleaned)) {
+            continue;
+        }
+        return { raw: cleaned, normalized };
+    }
+
+    return null;
+}
+
+function getMessageUrls(message) {
+    const text = getMessageText(message);
+    const urls = extractUrls(text);
+
+    // Telegram can store a clickable URL in a TextUrl entity, where the URL
+    // is not necessarily present in the visible caption text.
+    for (const entity of (message?.entities || [])) {
+        const className = entity?.className || entity?.constructor?.name || "";
+        if (/MessageEntityTextUrl/i.test(className) && entity.url) {
+            urls.push(String(entity.url));
+        }
+    }
+
+    return uniqueArray(urls.map(normalizeUrl).filter(Boolean));
+}
+
 function extractNumbers(value) {
     return uniqueArray(
         String(value || "").match(/\d+(?:\.\d+)?/g) || []
@@ -358,29 +423,23 @@ function getQueueText(item) {
 }
 
 function getQueueUrls(item) {
-    const source = [
-        item.source_text,
-        item.search_query,
-        item.first_link,
-        item.product_url,
-        item.related_links
-    ]
+    const primary = getPrimaryProductUrl(item);
+    const source = [item.source_text, item.caption, item.search_query, item.product_url, item.related_links]
         .filter(Boolean)
         .join(" ");
 
     let urls = extractUrls(source);
-
     if (Array.isArray(item.related_links)) {
-        urls = urls.concat(
-            item.related_links.filter(
-                value => typeof value === "string"
-            )
-        );
+        urls = urls.concat(item.related_links.filter(value => typeof value === "string"));
     }
 
-    return uniqueArray(
-        urls.map(normalizeUrl).filter(Boolean)
-    );
+    const oldUrl = normalizeUrl(item.old_url || "");
+    const normalized = urls
+        .filter(url => !isExpiredTelegramFileUrl(url) && normalizeUrl(url) !== oldUrl)
+        .map(normalizeUrl)
+        .filter(Boolean);
+
+    return uniqueArray([...(primary ? [primary.normalized] : []), ...normalized]);
 }
 
 function getQueueNumbers(item) {
@@ -474,107 +533,68 @@ function isTelegramPhotoMessage(message) {
 
 function calculateMatchScore(message, item) {
     const messageText = getMessageText(message);
-
     const queueText = getQueueText(item);
-
     const messageNormalized = normalizeText(messageText);
     const queueNormalized = normalizeText(queueText);
-
-    const queueWords = uniqueArray(
-        extractWords(queueNormalized)
-    );
-
-    const messageWords = new Set(
-        extractWords(messageNormalized)
-    );
+    const queueWords = uniqueArray(extractWords(queueNormalized));
+    const messageWords = new Set(extractWords(messageNormalized));
+    const primary = getPrimaryProductUrl(item);
+    const messageUrls = getMessageUrls(message);
 
     let score = 0;
-
-    // Caption keyword matching
     let matchedWords = 0;
 
     for (const word of queueWords) {
-        if (messageWords.has(word)) {
-            matchedWords++;
-        }
+        if (messageWords.has(word)) matchedWords++;
     }
 
     if (queueWords.length > 0) {
-        const ratio = matchedWords / queueWords.length;
-
-        score += Math.round(ratio * 45);
+        score += Math.round((matchedWords / queueWords.length) * 45);
     }
 
-    // Important title/search phrase matching
     if (
         queueNormalized.length > 10 &&
-        messageNormalized.includes(
-            queueNormalized.substring(0, Math.min(35, queueNormalized.length))
-        )
+        messageNormalized.includes(queueNormalized.substring(0, Math.min(35, queueNormalized.length)))
     ) {
         score += 15;
     }
 
-    // URL matching
-    const queueUrls = getQueueUrls(item);
-
-    const messageUrls = extractUrls(messageText)
-        .map(normalizeUrl);
-
-    for (const url of queueUrls) {
-        if (messageUrls.includes(url)) {
-            score += 30;
-            break;
-        }
+    // Exact normalized match for the FIRST product URL has dominant priority.
+    const primaryUrlMatched = Boolean(primary && messageUrls.includes(primary.normalized));
+    if (primaryUrlMatched) {
+        score += 1000;
+    } else {
+        const otherUrls = getQueueUrls(item).filter(url => !primary || url !== primary.normalized);
+        if (otherUrls.some(url => messageUrls.includes(url))) score += 30;
     }
 
-    // Number matching
     const queueNumbers = getQueueNumbers(item);
-
     const messageNumbers = extractNumbers(messageText);
-
     let matchedNumbers = 0;
-
     for (const number of queueNumbers) {
-        if (messageNumbers.includes(number)) {
-            matchedNumbers++;
-        }
+        if (messageNumbers.includes(number)) matchedNumbers++;
     }
-
     if (queueNumbers.length > 0) {
-        score += Math.min(
-            15,
-            Math.round(
-                (matchedNumbers / queueNumbers.length) * 15
-            )
-        );
+        score += Math.min(15, Math.round((matchedNumbers / queueNumbers.length) * 15));
     }
 
-    // Date proximity
     const targetTimestamp = getTargetTimestamp(item);
     const messageTimestamp = getMessageDate(message);
-
     if (targetTimestamp && messageTimestamp) {
-        const differenceHours =
-            Math.abs(targetTimestamp - messageTimestamp) / 3600;
-
-        if (differenceHours <= 1) {
-            score += 25;
-        } else if (differenceHours <= 6) {
-            score += 20;
-        } else if (differenceHours <= 24) {
-            score += 15;
-        } else if (differenceHours <= 72) {
-            score += 8;
-        } else if (differenceHours <= 168) {
-            score += 3;
-        }
+        const differenceHours = Math.abs(targetTimestamp - messageTimestamp) / 3600;
+        if (differenceHours <= 1) score += 25;
+        else if (differenceHours <= 6) score += 20;
+        else if (differenceHours <= 24) score += 15;
+        else if (differenceHours <= 72) score += 8;
+        else if (differenceHours <= 168) score += 3;
     }
 
     return {
         score,
         matchedWords,
         totalWords: queueWords.length,
+        primaryUrlMatched,
+        messageUrls,
         messageText
     };
 }
@@ -587,49 +607,66 @@ function calculateMatchScore(message, item) {
 async function getTelegramMessages(entity, item) {
     const messages = new Map();
 
-    // Search latest messages.
-    try {
-        const latestMessages = await telegramClient.getMessages(
-            entity,
-            {
-                limit: MESSAGE_SEARCH_LIMIT
-            }
-        );
-
-        for (const message of latestMessages) {
-            if (message && message.id) {
+    async function collect(iterable, label) {
+        let count = 0;
+        for await (const message of iterable) {
+            if (message?.id) {
                 messages.set(message.id, message);
+                count++;
             }
         }
+        log(`${label} returned ${count} messages.`);
+    }
 
-        log(
-            `Latest message search returned ${latestMessages.length} messages.`
+    const primary = getPrimaryProductUrl(item);
+    if (primary) {
+        log("Primary product URL extracted from source caption:", primary.raw);
+        const searchTerms = [];
+        searchTerms.push(primary.raw);
+        try {
+            const parsed = new URL(primary.raw);
+            const pathPart = parsed.pathname.split("/").filter(Boolean).pop();
+            if (pathPart && pathPart.length >= 5) searchTerms.push(pathPart);
+            if (parsed.hostname) searchTerms.push(parsed.hostname.replace(/^www\./i, ""));
+        } catch {}
+
+        for (const term of uniqueArray(searchTerms).slice(0, 3)) {
+            try {
+                await collect(
+                    telegramClient.iterMessages(entity, {
+                        search: term,
+                        limit: MESSAGE_SEARCH_LIMIT
+                    }),
+                    `Primary-link search (${term.substring(0, 70)})`
+                );
+            } catch (error) {
+                log("Primary-link Telegram search failed:", error.message);
+            }
+        }
+    } else {
+        log("No primary product URL found in queue caption; using caption/title fallback search.");
+    }
+
+    // Recent channel messages are a fallback and are still locally filtered below.
+    try {
+        await collect(
+            telegramClient.iterMessages(entity, { limit: MESSAGE_SEARCH_LIMIT }),
+            "Latest-message search"
         );
     } catch (error) {
         log("Latest message search failed:", error.message);
     }
 
-    // Search around the original post date.
+    // Date-based search is an additional fallback, not the primary identifier.
     const targetTimestamp = getTargetTimestamp(item);
-
     if (targetTimestamp) {
         try {
-            const aroundDate = await telegramClient.getMessages(
-                entity,
-                {
+            await collect(
+                telegramClient.iterMessages(entity, {
                     limit: MESSAGE_SEARCH_LIMIT,
                     offsetDate: targetTimestamp + 86400
-                }
-            );
-
-            for (const message of aroundDate) {
-                if (message && message.id) {
-                    messages.set(message.id, message);
-                }
-            }
-
-            log(
-                `Date-based search returned ${aroundDate.length} messages.`
+                }),
+                "Date-based search"
             );
         } catch (error) {
             log("Date-based message search failed:", error.message);
@@ -646,7 +683,6 @@ async function getTelegramMessages(entity, item) {
 
 async function findBestPhotoMessage(item) {
     const entity = await resolveChannel(item);
-
     const messages = await getTelegramMessages(entity, item);
 
     if (!messages.length) {
@@ -654,59 +690,65 @@ async function findBestPhotoMessage(item) {
         return null;
     }
 
-    const photoMessages = messages.filter(
-        isTelegramPhotoMessage
+    // Only Telegram messages with BOTH a photo and a non-empty caption qualify.
+    const photoCaptionMessages = messages.filter(message =>
+        isTelegramPhotoMessage(message) && getMessageText(message).trim().length > 0
     );
 
-    if (!photoMessages.length) {
-        log("No photo messages found in the searched messages.");
+    log(`Photo messages with captions found: ${photoCaptionMessages.length}`);
+    if (!photoCaptionMessages.length) {
+        log("No photo messages with captions found. Item remains pending.");
         return null;
     }
 
-    const scored = photoMessages.map(message => {
-        const result = calculateMatchScore(message, item);
+    const primary = getPrimaryProductUrl(item);
+    if (primary) {
+        log("Checking exact primary product URL in photo captions:", primary.raw);
+    }
 
-        return {
-            message,
-            ...result
-        };
-    });
+    const scored = photoCaptionMessages.map(message => ({
+        message,
+        ...calculateMatchScore(message, item)
+    }));
 
-    scored.sort((a, b) => b.score - a.score);
+    // Exact match of the first product URL outranks all keyword/date matches.
+    const exactPrimaryMatches = scored.filter(result => result.primaryUrlMatched);
+    const pool = exactPrimaryMatches.length ? exactPrimaryMatches : scored;
+    if (exactPrimaryMatches.length) {
+        log(`Exact first-link matches found in photo captions: ${exactPrimaryMatches.length}`);
+    } else if (primary) {
+        log("No exact first-link match found; using caption/title/date fallback scoring.");
+    }
 
-    const best = scored[0];
-    const second = scored[1];
+    pool.sort((a, b) => b.score - a.score);
+    const best = pool[0];
+    const second = pool[1];
 
-    log("Best Telegram photo match:", {
+    log("Best Telegram photo-caption match:", {
         messageId: best.message.id,
         score: best.score,
+        primaryUrlMatched: best.primaryUrlMatched,
         matchedWords: best.matchedWords,
         totalWords: best.totalWords
     });
 
     if (second) {
-        log("Second best match:", {
+        log("Second best photo-caption match:", {
             messageId: second.message.id,
-            score: second.score
+            score: second.score,
+            primaryUrlMatched: second.primaryUrlMatched
         });
     }
 
-    if (best.score < MIN_MATCH_SCORE) {
-        log(
-            `Match rejected. Score ${best.score} is below minimum ${MIN_MATCH_SCORE}.`
-        );
-
+    // Exact first-link match is accepted as strong evidence unless another
+    // exact-link candidate is too close; fallback matches retain the threshold.
+    if (!best.primaryUrlMatched && best.score < MIN_MATCH_SCORE) {
+        log(`Fallback match rejected. Score ${best.score} is below minimum ${MIN_MATCH_SCORE}.`);
         return null;
     }
 
-    if (
-        second &&
-        best.score - second.score < MIN_MATCH_GAP
-    ) {
-        log(
-            `Match rejected because the top two results are too close.`
-        );
-
+    if (second && best.score - second.score < MIN_MATCH_GAP) {
+        log("Match rejected because the top two eligible results are too close.");
         return null;
     }
 
@@ -1145,7 +1187,7 @@ async function processQueueItem(item) {
         target: item.target,
         target_id: item.target_id || item.post_id,
         post_title: item.post_title || item.title || "",
-        old_url: item.old_url
+        old_url_present: Boolean(item.old_url)
     });
 
     if (!canRetry(item)) {
