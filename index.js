@@ -9,8 +9,9 @@ const PHP_ENDPOINT = process.env.PHP_ENDPOINT || "https://lootdealtricky.in/tg2w
 const PHP_SECRET = process.env.PHP_SECRET || "hvhjhgyuyt78687697t8784";
 const STRING_SESSION = process.env.STRING_SESSION || "";
 
-const EXPIRED_BATCH_LIMIT = Number(process.env.EXPIRED_BATCH_LIMIT || 15);
+const EXPIRED_BATCH_LIMIT = Number(process.env.EXPIRED_BATCH_LIMIT || 10);
 const LOOP_DELAY_MS = Number(process.env.LOOP_DELAY_MS || 2500);
+const MEDIA_DOWNLOAD_TIMEOUT_MS = Number(process.env.MEDIA_DOWNLOAD_TIMEOUT_MS || 22000);
 const PORT = Number(process.env.PORT || 10000);
 
 const IMGBB_API_KEYS = [
@@ -28,6 +29,18 @@ let clientInitPromise = null;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout(promise, ms, label = "Operation") {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 async function fetchJson(url, options = {}) {
@@ -56,17 +69,41 @@ async function downloadBuffer(url, timeoutMs = 15000) {
   }
 }
 
-async function getTelegramClient() {
-  if (clientInstance) return clientInstance;
+async function connectFreshGramJsClient() {
+  const client = new TelegramClient(new StringSession(STRING_SESSION), API_ID, API_HASH, {
+    connectionRetries: 5,
+    retryDelay: 1500,
+    timeout: 20,
+    autoReconnect: true,
+  });
+  await client.connect();
+  return client;
+}
+
+async function getTelegramClient(forceReconnect = false) {
   if (!API_ID || !API_HASH || !STRING_SESSION) {
     throw new Error("Missing API_ID, API_HASH, or STRING_SESSION in environment variables");
   }
+
+  if (forceReconnect) {
+    if (clientInstance) {
+      try {
+        await clientInstance.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      clientInstance = null;
+    }
+    clientInitPromise = null;
+  }
+
+  if (clientInstance && clientInstance.connected) {
+    return clientInstance;
+  }
+
   if (!clientInitPromise) {
     clientInitPromise = (async () => {
-      const client = new TelegramClient(new StringSession(STRING_SESSION), API_ID, API_HASH, {
-        connectionRetries: 5,
-      });
-      await client.connect();
+      const client = await connectFreshGramJsClient();
       clientInstance = client;
       console.log("[worker] GramJS client connected successfully.");
       return client;
@@ -75,6 +112,7 @@ async function getTelegramClient() {
       throw err;
     });
   }
+
   return clientInitPromise;
 }
 
@@ -101,13 +139,13 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
   const firstLink = item.first_link || "";
   const relatedLinks = Array.isArray(item.related_links) ? item.related_links : [];
 
-  // 1. Link match
+  // 1. Link match (sabse strong signal)
   if (firstLink && hay.includes(String(firstLink).toLowerCase())) {
-    score += 50;
+    score += 55;
   }
   for (const rLink of relatedLinks) {
     if (rLink && hay.includes(String(rLink).toLowerCase())) {
-      score += 25;
+      score += 30;
       break;
     }
   }
@@ -120,12 +158,13 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
     }
   }
 
-  // 3. Keywords / text match
+  // 3. Keywords / text match (template noise words ko ignore karke)
   if (query) {
+    const noiseWords = new Set(["अगर", "टरन", "जगह", "आपक", "इसस", "अपड", "नक", "पर", "और", "है", "का", "की", "के"]);
     const words = query
       .split(/\s+/)
       .map((w) => w.trim().toLowerCase())
-      .filter((w) => w.length >= 2);
+      .filter((w) => w.length >= 2 && !noiseWords.has(w));
     for (const w of words) {
       if (hay.includes(w)) {
         score += 8;
@@ -137,47 +176,85 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
   const postSec = parsePostTimestamp(item);
   if (postSec && msgDateSec) {
     const diffHours = Math.abs(msgDateSec - postSec) / 3600;
-    if (diffHours <= 6) score += 20;
-    else if (diffHours <= 24) score += 12;
-    else if (diffHours <= 72) score += 5;
+    if (diffHours <= 2) score += 25;
+    else if (diffHours <= 12) score += 15;
+    else if (diffHours <= 48) score += 8;
   }
 
   return score;
 }
 
+async function downloadBestMsgMedia(client, bestMsg, item) {
+  try {
+    const downloaded = await withTimeout(
+      client.downloadMedia(bestMsg, {}),
+      MEDIA_DOWNLOAD_TIMEOUT_MS,
+      `downloadMedia(post=${item.post_id || item.target_id})`
+    );
+    if (Buffer.isBuffer(downloaded) && downloaded.length > 0) {
+      return downloaded;
+    }
+    return null;
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    console.log(`[worker] GramJS download error for [post ${item.post_id || item.target_id}]: ${msg}`);
+    // Connection timeout/disconnect ke baad client ko fresh reconnect ke liye reset karein
+    if (msg.toLowerCase().includes("timed out") || msg.toLowerCase().includes("disconnect") || msg.toLowerCase().includes("connection")) {
+      await getTelegramClient(true).catch(() => {});
+    }
+    return null;
+  }
+}
+
 async function searchAndDownloadFromChannel(item) {
-  const client = await getTelegramClient();
+  let client = await getTelegramClient(false);
   const postTs = parsePostTimestamp(item);
 
-  const fetchOpts = { limit: 50 };
+  const fetchOpts = { limit: 45 };
   if (postTs) {
     // Post ke time se thoda aage ka offsetDate taaki us waqt aur aas-paas ke channel messages milen
-    fetchOpts.offsetDate = postTs + 3600;
+    fetchOpts.offsetDate = postTs + 1800;
   }
 
-  const messages = await client.getMessages(CHANNEL, fetchOpts);
-  let bestMsg = null;
-  let bestScore = 0;
+  let messages = [];
+  try {
+    messages = await withTimeout(
+      client.getMessages(CHANNEL, fetchOpts),
+      15000,
+      `getMessages(post=${item.post_id || item.target_id})`
+    );
+  } catch (err) {
+    console.log(`[worker] getMessages retry with fresh client for [post ${item.post_id || item.target_id}]: ${err && err.message ? err.message : err}`);
+    client = await getTelegramClient(true);
+    messages = await withTimeout(
+      client.getMessages(CHANNEL, fetchOpts),
+      15000,
+      `getMessages-retry(post=${item.post_id || item.target_id})`
+    );
+  }
 
+  // Sirf photo/media wale messages ko rank karein
+  const candidates = [];
   for (const m of messages || []) {
     if (!m || !m.media) continue;
     const text = m.message || "";
     const msgSec = m.date || 0;
     const sc = scoreChannelMessage(text, msgSec, item);
-    if (sc > bestScore) {
-      bestScore = sc;
-      bestMsg = m;
+    if (sc >= 12) {
+      candidates.push({ msg: m, score: sc });
     }
   }
 
-  if (!bestMsg || bestScore < 12) {
-    return null;
+  candidates.sort((a, b) => b.score - a.score);
+
+  // Sabse best 2 candidate messages try karein
+  for (const cand of candidates.slice(0, 2)) {
+    const buf = await downloadBestMsgMedia(client, cand.msg, item);
+    if (buf) {
+      return buf;
+    }
   }
 
-  const downloaded = await client.downloadMedia(bestMsg, {});
-  if (Buffer.isBuffer(downloaded) && downloaded.length > 0) {
-    return downloaded;
-  }
   return null;
 }
 
@@ -189,26 +266,37 @@ async function recoverMediaForExpiredItem(item) {
     directUrl = `https://${wpMatch[1]}`;
   }
   if (directUrl) {
-    const buf = await downloadBuffer(directUrl);
+    const buf = await downloadBuffer(directUrl, 12000);
     if (buf) return buf;
   }
 
-  // 2. Post date + text/numbers + links ke hisaab se channel message se media download karein
+  // 2. Post date + text/numbers + first/related links ke hisaab se channel message se media download karein
   const channelBuf = await searchAndDownloadFromChannel(item);
   if (channelBuf) return channelBuf;
 
   return null;
 }
 
-async function uploadToImgBB(imageBuffer) {
+async function uploadToImgBB(imageBuffer, postLabel = "") {
   const total = IMGBB_API_KEYS.length;
   if (total === 0) return null;
+
+  // Bohat badi ya 0-byte file ho to skip karein
+  if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
+    console.log(`[worker] ImgBB skipped empty buffer ${postLabel}`);
+    return null;
+  }
+  if (imageBuffer.length > 25 * 1024 * 1024) {
+    console.log(`[worker] ImgBB skipped oversized buffer (${imageBuffer.length} bytes) ${postLabel}`);
+    return null;
+  }
 
   const base64Image = imageBuffer.toString("base64");
 
   for (let i = 0; i < total; i++) {
     const idx = (keyCursor + i) % total;
     const apiKey = IMGBB_API_KEYS[idx];
+    const maskedKey = `${apiKey.slice(0, 6)}...`;
 
     const form = new URLSearchParams({
       key: apiKey,
@@ -216,18 +304,32 @@ async function uploadToImgBB(imageBuffer) {
     });
 
     try {
-      const res = await fetch("https://api.imgbb.com/1/upload", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: form,
-      });
-      const json = await res.json();
+      const res = await withTimeout(
+        fetch("https://api.imgbb.com/1/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form,
+        }),
+        20000,
+        `imgbb-upload(key#${idx})`
+      );
+      const rawText = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        json = null;
+      }
+
       if (res.ok && json && json.success && json.data && json.data.url) {
         keyCursor = (idx + 1) % total;
         return json.data.url;
       }
-    } catch {
-      // Try next key
+
+      const apiErr = (json && json.error && json.error.message) || rawText.slice(0, 140);
+      console.log(`[worker] ImgBB key#${idx} (${maskedKey}) failed HTTP ${res.status} ${postLabel}: ${apiErr}`);
+    } catch (err) {
+      console.log(`[worker] ImgBB key#${idx} (${maskedKey}) error ${postLabel}: ${err && err.message ? err.message : err}`);
     }
   }
 
@@ -273,11 +375,12 @@ async function processQueueOnce() {
   console.log(`[worker] Processing ${items.length} queued items (total queued: ${data.total_queued})`);
 
   for (const item of items) {
+    const postTag = `[post ${item.post_id || item.target_id}]`;
     const mediaBuf = await recoverMediaForExpiredItem(item);
 
     if (!mediaBuf) {
       console.log(
-        `[worker] Skipping [post ${item.post_id || item.target_id}] date="${item.post_date || ""}" query="${item.search_query || ""}" firstLink="${item.first_link || ""}" -> ${item.old_url}`
+        `[worker] Skipping ${postTag} date="${item.post_date || ""}" query="${item.search_query || ""}" firstLink="${item.first_link || ""}" -> ${item.old_url}`
       );
       await sendUpdateCallback({
         target: item.target,
@@ -289,9 +392,9 @@ async function processQueueOnce() {
       continue;
     }
 
-    const newUrl = await uploadToImgBB(mediaBuf);
+    const newUrl = await uploadToImgBB(mediaBuf, postTag);
     if (!newUrl) {
-      console.log(`[worker] ImgBB upload failed for [post ${item.post_id || item.target_id}] ${item.old_url}`);
+      console.log(`[worker] ImgBB upload failed for ${postTag} ${item.old_url}`);
       continue;
     }
 
@@ -303,7 +406,7 @@ async function processQueueOnce() {
       new_url: newUrl,
     });
 
-    console.log(`[worker] UpdatedExistingPost=${ok} [post ${item.post_id || item.target_id}] ${item.old_url} -> ${newUrl}`);
+    console.log(`[worker] UpdatedExistingPost=${ok} ${postTag} ${item.old_url} -> ${newUrl}`);
   }
 }
 
