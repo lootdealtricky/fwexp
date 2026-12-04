@@ -12,6 +12,8 @@ const STRING_SESSION = process.env.STRING_SESSION || "";
 const EXPIRED_BATCH_LIMIT = Number(process.env.EXPIRED_BATCH_LIMIT || 10);
 const LOOP_DELAY_MS = Number(process.env.LOOP_DELAY_MS || 2500);
 const MEDIA_DOWNLOAD_TIMEOUT_MS = Number(process.env.MEDIA_DOWNLOAD_TIMEOUT_MS || 22000);
+const IMGBB_UPLOAD_TIMEOUT_MS = Number(process.env.IMGBB_UPLOAD_TIMEOUT_MS || 12000);
+const MAX_MEDIA_BYTES = Number(process.env.MAX_MEDIA_BYTES || 4 * 1024 * 1024); // 4 MB
 const PORT = Number(process.env.PORT || 10000);
 
 const IMGBB_API_KEYS = [
@@ -192,13 +194,18 @@ async function downloadBestMsgMedia(client, bestMsg, item) {
       `downloadMedia(post=${item.post_id || item.target_id})`
     );
     if (Buffer.isBuffer(downloaded) && downloaded.length > 0) {
+      if (downloaded.length > MAX_MEDIA_BYTES) {
+        console.log(
+          `[worker] Skipping large media (${downloaded.length} bytes > ${MAX_MEDIA_BYTES}) for [post ${item.post_id || item.target_id}]`
+        );
+        return null;
+      }
       return downloaded;
     }
     return null;
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
     console.log(`[worker] GramJS download error for [post ${item.post_id || item.target_id}]: ${msg}`);
-    // Connection timeout/disconnect ke baad client ko fresh reconnect ke liye reset karein
     if (msg.toLowerCase().includes("timed out") || msg.toLowerCase().includes("disconnect") || msg.toLowerCase().includes("connection")) {
       await getTelegramClient(true).catch(() => {});
     }
@@ -212,7 +219,6 @@ async function searchAndDownloadFromChannel(item) {
 
   const fetchOpts = { limit: 45 };
   if (postTs) {
-    // Post ke time se thoda aage ka offsetDate taaki us waqt aur aas-paas ke channel messages milen
     fetchOpts.offsetDate = postTs + 1800;
   }
 
@@ -233,7 +239,6 @@ async function searchAndDownloadFromChannel(item) {
     );
   }
 
-  // Sirf photo/media wale messages ko rank karein
   const candidates = [];
   for (const m of messages || []) {
     if (!m || !m.media) continue;
@@ -247,7 +252,6 @@ async function searchAndDownloadFromChannel(item) {
 
   candidates.sort((a, b) => b.score - a.score);
 
-  // Sabse best 2 candidate messages try karein
   for (const cand of candidates.slice(0, 2)) {
     const buf = await downloadBestMsgMedia(client, cand.msg, item);
     if (buf) {
@@ -267,7 +271,7 @@ async function recoverMediaForExpiredItem(item) {
   }
   if (directUrl) {
     const buf = await downloadBuffer(directUrl, 12000);
-    if (buf) return buf;
+    if (buf && buf.length <= MAX_MEDIA_BYTES) return buf;
   }
 
   // 2. Post date + text/numbers + first/related links ke hisaab se channel message se media download karein
@@ -277,40 +281,55 @@ async function recoverMediaForExpiredItem(item) {
   return null;
 }
 
+function detectImageExtAndMime(buf) {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: "jpg", mime: "image/jpeg" };
+  }
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { ext: "png", mime: "image/png" };
+  }
+  if (buf.length >= 12 && buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP") {
+    return { ext: "webp", mime: "image/webp" };
+  }
+  if (buf.length >= 6 && (buf.slice(0, 6).toString("ascii") === "GIF87a" || buf.slice(0, 6).toString("ascii") === "GIF89a")) {
+    return { ext: "gif", mime: "image/gif" };
+  }
+  return { ext: "jpg", mime: "image/jpeg" };
+}
+
 async function uploadToImgBB(imageBuffer, postLabel = "") {
   const total = IMGBB_API_KEYS.length;
   if (total === 0) return null;
 
-  // Bohat badi ya 0-byte file ho to skip karein
   if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
     console.log(`[worker] ImgBB skipped empty buffer ${postLabel}`);
     return null;
   }
-  if (imageBuffer.length > 25 * 1024 * 1024) {
+  if (imageBuffer.length > MAX_MEDIA_BYTES) {
     console.log(`[worker] ImgBB skipped oversized buffer (${imageBuffer.length} bytes) ${postLabel}`);
     return null;
   }
 
-  const base64Image = imageBuffer.toString("base64");
+  const { ext, mime } = detectImageExtAndMime(imageBuffer);
+  let consecutiveTimeouts = 0;
 
   for (let i = 0; i < total; i++) {
     const idx = (keyCursor + i) % total;
     const apiKey = IMGBB_API_KEYS[idx];
     const maskedKey = `${apiKey.slice(0, 6)}...`;
 
-    const form = new URLSearchParams({
-      key: apiKey,
-      image: base64Image,
-    });
+    const formData = new FormData();
+    formData.append("key", apiKey);
+    const blob = new Blob([imageBuffer], { type: mime });
+    formData.append("image", blob, `media_${Date.now()}.${ext}`);
 
     try {
       const res = await withTimeout(
         fetch("https://api.imgbb.com/1/upload", {
           method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: form,
+          body: formData,
         }),
-        20000,
+        IMGBB_UPLOAD_TIMEOUT_MS,
         `imgbb-upload(key#${idx})`
       );
       const rawText = await res.text();
@@ -326,10 +345,19 @@ async function uploadToImgBB(imageBuffer, postLabel = "") {
         return json.data.url;
       }
 
+      consecutiveTimeouts = 0;
       const apiErr = (json && json.error && json.error.message) || rawText.slice(0, 140);
       console.log(`[worker] ImgBB key#${idx} (${maskedKey}) failed HTTP ${res.status} ${postLabel}: ${apiErr}`);
     } catch (err) {
-      console.log(`[worker] ImgBB key#${idx} (${maskedKey}) error ${postLabel}: ${err && err.message ? err.message : err}`);
+      const msg = err && err.message ? err.message : String(err);
+      console.log(`[worker] ImgBB key#${idx} (${maskedKey}) error ${postLabel}: ${msg}`);
+      if (msg.toLowerCase().includes("timed out")) {
+        consecutiveTimeouts++;
+        if (consecutiveTimeouts >= 2) {
+          console.log(`[worker] Stopping remaining ImgBB keys after 2 timeouts ${postLabel}`);
+          break;
+        }
+      }
     }
   }
 
