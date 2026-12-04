@@ -902,42 +902,89 @@ async function uploadToImgBB(buffer) {
             );
 
             const endpoint =
-                "https://api.imgbb.com/1/upload?key=" +
-                encodeURIComponent(apiKey);
+    "https://api.imgbb.com/1/upload?key=" +
+    encodeURIComponent(apiKey);
 
-            const response = await fetchWithTimeout(
-                endpoint,
-                {
-                    method: "POST",
-                    body: formData
-                },
-                IMGBB_UPLOAD_TIMEOUT_MS
-            );
+// DEBUG: ImgBB को भेजे जा रहे डेटा की जानकारी
+const safeEndpoint = endpoint.replace(
+    /([?&]key=)[^&]+/i,
+    "$1[REDACTED]"
+);
 
-            const responseText = await response.text();
+log("[IMGBB DEBUG] Upload request:", {
+    method: "POST",
+    endpoint: safeEndpoint,
+    payload_type: "multipart/form-data",
+    form_fields: ["image"],
+    file_name: "telegram-photo.jpg",
+    mime_type: "application/octet-stream",
+    image_bytes: buffer.length,
+    image_sha256: crypto
+        .createHash("sha256")
+        .update(buffer)
+        .digest("hex"),
+    api_key: "[REDACTED]"
+});
 
-            let data;
+const response = await fetchWithTimeout(
+    endpoint,
+    {
+        method: "POST",
+        body: formData
+    },
+    IMGBB_UPLOAD_TIMEOUT_MS
+);
 
-            try {
-                data = JSON.parse(responseText);
-            } catch {
-                throw new Error(
-                    "ImgBB returned invalid JSON: " +
-                    responseText.substring(0, 200)
-                );
-            }
+const responseText = await response.text();
 
-            if (
-                response.ok &&
-                data.success &&
-                data.data &&
-                data.data.url
-            ) {
-                log("ImgBB upload successful.");
+// Response में delete_url या API secret लॉग नहीं करना
+let safePreview = responseText.substring(0, 500);
 
-                return data.data.url;
-            }
+try {
+    const parsed = JSON.parse(responseText);
 
+    if (parsed?.data?.delete_url) {
+        parsed.data.delete_url = "[REDACTED]";
+    }
+
+    safePreview = JSON.stringify(parsed).substring(0, 500);
+} catch {
+    // HTML या invalid JSON response का छोटा preview दिखेगा
+}
+
+log("[IMGBB DEBUG] Upload response:", {
+    http_status: response.status,
+    ok: response.ok,
+    content_type: response.headers.get("content-type"),
+    response_url: response.url,
+    response_preview: safePreview
+});
+
+let data;
+
+try {
+    data = JSON.parse(responseText);
+} catch {
+    throw new Error(
+        "ImgBB returned invalid JSON: " +
+        responseText.substring(0, 200)
+    );
+}
+
+if (
+    response.ok &&
+    data.success &&
+    data.data &&
+    data.data.url
+) {
+    // यह असली नई ImgBB URL है
+    log(
+        "[IMGBB DEBUG] NEW IMAGE URL:",
+        data.data.url
+    );
+
+    return data.data.url;
+}
             const apiError =
                 data.error?.message ||
                 data.status_txt ||
@@ -1047,14 +1094,29 @@ async function sendUpdateCallback(item, newUrl) {
     );
 
     formData.set(
-        "old_url",
-        String(item.old_url || "")
-    );
+    "old_url",
+    String(item.old_url || "")
+);
 
-    formData.set(
-        "new_url",
-        String(newUrl)
-    );
+formData.set(
+    "new_url",
+    String(newUrl)
+);
+
+// DEBUG: PHP को भेजी जाने वाली पूरी जानकारी
+log("[PHP CALLBACK DEBUG] Sending URL to PHP:", {
+    endpoint: PHP_ENDPOINT,
+    method: "POST",
+    action: "update_url",
+    target: String(item.target || "post"),
+    target_id: String(item.target_id || item.post_id || ""),
+    old_url: String(item.old_url || ""),
+    new_url: String(newUrl),
+    secret: "[REDACTED]",
+    skip_reason: "NOT SENT"
+});
+
+// Do not send skip_reason for normal recovery failures.
 
     // Do not send skip_reason for normal recovery failures.
     // PHP may remove the queue item when skip_reason is supplied.
