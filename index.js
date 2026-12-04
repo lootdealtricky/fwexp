@@ -68,12 +68,12 @@ const PORT = Number(process.env.PORT || 10000);
 // Do not reuse keys that have already been exposed publicly.
 
 const IMGBB_API_KEYS = [
-    "PASTE_NEW_IMGBB_API_KEY_1",
-    "PASTE_NEW_IMGBB_API_KEY_2",
-    "PASTE_NEW_IMGBB_API_KEY_3",
-    "PASTE_NEW_IMGBB_API_KEY_4",
-    "PASTE_NEW_IMGBB_API_KEY_5",
-    "PASTE_NEW_IMGBB_API_KEY_6"
+    "904870685da8a7a613347ca9dd71bb12",
+    "1ac014abb1ae3974f6a5f2aefd471cfe",
+    "72d1a839d9aa44c5b753f75fcdf07373",
+    "1db21c53686390a92ddcef8c6e51fd7a",
+    "96fe90ea37c61f68e1c50864e0e0e7d5",
+    "ddaa9d6e90942755881721bd236e0487"
 ];
 
 const MIN_MATCH_SCORE = 35;
