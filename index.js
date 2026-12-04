@@ -12,7 +12,7 @@ const STRING_SESSION = process.env.STRING_SESSION || "";
 const EXPIRED_BATCH_LIMIT = Number(process.env.EXPIRED_BATCH_LIMIT || 10);
 const LOOP_DELAY_MS = Number(process.env.LOOP_DELAY_MS || 2500);
 const MEDIA_DOWNLOAD_TIMEOUT_MS = Number(process.env.MEDIA_DOWNLOAD_TIMEOUT_MS || 22000);
-const IMGBB_UPLOAD_TIMEOUT_MS = Number(process.env.IMGBB_UPLOAD_TIMEOUT_MS || 12000);
+const IMGBB_UPLOAD_TIMEOUT_MS = Number(process.env.IMGBB_UPLOAD_TIMEOUT_MS || 8000);
 const MAX_MEDIA_BYTES = Number(process.env.MAX_MEDIA_BYTES || 4 * 1024 * 1024); // 4 MB
 const PORT = Number(process.env.PORT || 10000);
 
@@ -55,7 +55,7 @@ async function fetchJson(url, options = {}) {
   }
 }
 
-async function downloadBuffer(url, timeoutMs = 15000) {
+async function downloadBuffer(url, timeoutMs = 12000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -141,7 +141,6 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
   const firstLink = item.first_link || "";
   const relatedLinks = Array.isArray(item.related_links) ? item.related_links : [];
 
-  // 1. Link match (sabse strong signal)
   if (firstLink && hay.includes(String(firstLink).toLowerCase())) {
     score += 55;
   }
@@ -152,7 +151,6 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
     }
   }
 
-  // 2. Numbers match
   for (const num of numbers) {
     const nStr = String(num).trim();
     if (nStr && hay.includes(nStr.toLowerCase())) {
@@ -160,7 +158,6 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
     }
   }
 
-  // 3. Keywords / text match (template noise words ko ignore karke)
   if (query) {
     const noiseWords = new Set(["अगर", "टरन", "जगह", "आपक", "इसस", "अपड", "नक", "पर", "और", "है", "का", "की", "के"]);
     const words = query
@@ -174,7 +171,6 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
     }
   }
 
-  // 4. Date proximity bonus
   const postSec = parsePostTimestamp(item);
   if (postSec && msgDateSec) {
     const diffHours = Math.abs(msgDateSec - postSec) / 3600;
@@ -246,7 +242,7 @@ async function searchAndDownloadFromChannel(item) {
     const msgSec = m.date || 0;
     const sc = scoreChannelMessage(text, msgSec, item);
     if (sc >= 12) {
-      candidates.push({ msg: m, score: sc });
+      candidates.push({ msg: m, score: sc, msgId: m.id });
     }
   }
 
@@ -255,7 +251,10 @@ async function searchAndDownloadFromChannel(item) {
   for (const cand of candidates.slice(0, 2)) {
     const buf = await downloadBestMsgMedia(client, cand.msg, item);
     if (buf) {
-      return buf;
+      return {
+        buffer: buf,
+        source: `telegram_channel(msgId=${cand.msgId},score=${cand.score})`,
+      };
     }
   }
 
@@ -263,7 +262,6 @@ async function searchAndDownloadFromChannel(item) {
 }
 
 async function recoverMediaForExpiredItem(item) {
-  // 1. Pehle direct old_url try karein (agar abhi bhi accessible ho)
   let directUrl = item.old_url || "";
   const wpMatch = directUrl.match(/https?:\/\/i[0-3]\.wp\.com\/(api\.telegram\.org\/file\/bot[^"'\s<>?&]+)/i);
   if (wpMatch) {
@@ -271,12 +269,15 @@ async function recoverMediaForExpiredItem(item) {
   }
   if (directUrl) {
     const buf = await downloadBuffer(directUrl, 12000);
-    if (buf && buf.length <= MAX_MEDIA_BYTES) return buf;
+    if (buf && buf.length <= MAX_MEDIA_BYTES) {
+      return { buffer: buf, source: `direct_url(${directUrl})` };
+    }
   }
 
-  // 2. Post date + text/numbers + first/related links ke hisaab se channel message se media download karein
-  const channelBuf = await searchAndDownloadFromChannel(item);
-  if (channelBuf) return channelBuf;
+  const channelRes = await searchAndDownloadFromChannel(item);
+  if (channelRes && channelRes.buffer) {
+    return channelRes;
+  }
 
   return null;
 }
@@ -364,7 +365,6 @@ async function uploadToImgBB(imageBuffer, postLabel = "") {
   return null;
 }
 
-// Sirf maujooda post/meta ka old_url -> new_url update karne ke liye callback (koi nayi post nahi banti)
 async function sendUpdateCallback(payload) {
   const form = new URLSearchParams({
     action: "update_url",
@@ -404,11 +404,11 @@ async function processQueueOnce() {
 
   for (const item of items) {
     const postTag = `[post ${item.post_id || item.target_id}]`;
-    const mediaBuf = await recoverMediaForExpiredItem(item);
+    const recovered = await recoverMediaForExpiredItem(item);
 
-    if (!mediaBuf) {
+    if (!recovered || !recovered.buffer) {
       console.log(
-        `[worker] Skipping ${postTag} date="${item.post_date || ""}" query="${item.search_query || ""}" firstLink="${item.first_link || ""}" -> ${item.old_url}`
+        `[worker] Skipping ${postTag} date="${item.post_date || ""}" query="${item.search_query || ""}" firstLink="${item.first_link || ""}" | old_url=${item.old_url}`
       );
       await sendUpdateCallback({
         target: item.target,
@@ -420,21 +420,28 @@ async function processQueueOnce() {
       continue;
     }
 
-    const newUrl = await uploadToImgBB(mediaBuf, postTag);
-    if (!newUrl) {
-      console.log(`[worker] ImgBB upload failed for ${postTag} ${item.old_url}`);
+    console.log(
+      `[worker] MEDIA_FOUND ${postTag} source=${recovered.source} bytes=${recovered.buffer.length} | old_url=${item.old_url}`
+    );
+
+    const newImgbbUrl = await uploadToImgBB(recovered.buffer, postTag);
+    if (!newImgbbUrl) {
+      console.log(
+        `[worker] NEW_URL_PENDING_IMGBB ${postTag} found_from=${recovered.source} | old_url=${item.old_url} -> new_url=NONE (ImgBB timeout/failed)`
+      );
       continue;
     }
 
-    // Maujooda post/meta ko naye ImgBB link se update karein (nayi post create nahi hogi)
     const ok = await sendUpdateCallback({
       target: item.target,
       target_id: item.target_id,
       old_url: item.old_url,
-      new_url: newUrl,
+      new_url: newImgbbUrl,
     });
 
-    console.log(`[worker] UpdatedExistingPost=${ok} ${postTag} ${item.old_url} -> ${newUrl}`);
+    console.log(
+      `[worker] NEW_URL_FOUND ${postTag} UpdatedExistingPost=${ok} | old_url=${item.old_url} -> new_url=${newImgbbUrl}`
+    );
   }
 }
 
