@@ -1,18 +1,17 @@
 const http = require("http");
+const { TelegramClient } = require("telegram");
+const { StringSession } = require("telegram/sessions");
 
-const PHP_MIG_URL = process.env.PHP_MIG_URL || "https://lootdealtricky.in/tg2wp/mig.php";
-const WEBHOOK_SECRET = process.env.PHP_SECRET || "hvhjhgyuyt78687697t8784";
-const BOT_TOKEN = process.env.BOT_TOKEN || "8985235603:AAH32YmypWuJFDXGCVdoB6i4O-ftVXKK0lI";
-const CHANNEL_ID = process.env.CHANNEL_ID || "-1002354926121";
-const CHANNEL_SEARCH_API_URL = process.env.CHANNEL_SEARCH_API_URL || "";
+const API_ID = Number(process.env.API_ID || 0);
+const API_HASH = process.env.API_HASH || "";
+const CHANNEL = process.env.CHANNEL || "-1002354926121";
+const PHP_ENDPOINT = process.env.PHP_ENDPOINT || "https://lootdealtricky.in/tg2wp/mig.php";
+const PHP_SECRET = process.env.PHP_SECRET || "hvhjhgyuyt78687697t8784";
+const STRING_SESSION = process.env.STRING_SESSION || "";
+
 const EXPIRED_BATCH_LIMIT = Number(process.env.EXPIRED_BATCH_LIMIT || 15);
 const LOOP_DELAY_MS = Number(process.env.LOOP_DELAY_MS || 2500);
 const PORT = Number(process.env.PORT || 10000);
-
-// Optional GramJS Userbot env vars (agar aap GramJS client ko yahan attach karein)
-const TG_API_ID = Number(process.env.TG_API_ID || 0);
-const TG_API_HASH = process.env.TG_API_HASH || "";
-const TG_SESSION = process.env.TG_SESSION || "";
 
 const IMGBB_API_KEYS = [
   "904870685da8a7a613347ca9dd71bb12",
@@ -24,7 +23,8 @@ const IMGBB_API_KEYS = [
 ];
 
 let keyCursor = 0;
-let gramJsClientPromise = null;
+let clientInstance = null;
+let clientInitPromise = null;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -56,14 +56,26 @@ async function downloadBuffer(url, timeoutMs = 15000) {
   }
 }
 
-async function getFileUrlByFileId(fileId) {
-  if (!fileId) return null;
-  const apiUrl = `https://api.telegram.org/bot${BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`;
-  const { status, data } = await fetchJson(apiUrl);
-  if (status === 200 && data && data.ok && data.result && data.result.file_path) {
-    return `https://api.telegram.org/file/bot${BOT_TOKEN}/${data.result.file_path.replace(/^\/+/, "")}`;
+async function getTelegramClient() {
+  if (clientInstance) return clientInstance;
+  if (!API_ID || !API_HASH || !STRING_SESSION) {
+    throw new Error("Missing API_ID, API_HASH, or STRING_SESSION in environment variables");
   }
-  return null;
+  if (!clientInitPromise) {
+    clientInitPromise = (async () => {
+      const client = new TelegramClient(new StringSession(STRING_SESSION), API_ID, API_HASH, {
+        connectionRetries: 5,
+      });
+      await client.connect();
+      clientInstance = client;
+      console.log("[worker] GramJS client connected successfully.");
+      return client;
+    })().catch((err) => {
+      clientInitPromise = null;
+      throw err;
+    });
+  }
+  return clientInitPromise;
 }
 
 function parsePostTimestamp(item) {
@@ -79,7 +91,6 @@ function parsePostTimestamp(item) {
   return null;
 }
 
-// Channel message text/caption ko item ke text, numbers, aur links se score karna
 function scoreChannelMessage(msgText, msgDateSec, item) {
   const hay = (msgText || "").toLowerCase();
   if (!hay.trim()) return 0;
@@ -90,7 +101,7 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
   const firstLink = item.first_link || "";
   const relatedLinks = Array.isArray(item.related_links) ? item.related_links : [];
 
-  // 1. Link match (sabse strong signal)
+  // 1. Link match
   if (firstLink && hay.includes(String(firstLink).toLowerCase())) {
     score += 50;
   }
@@ -101,7 +112,7 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
     }
   }
 
-  // 2. Numbers match (price, code, model number, etc.)
+  // 2. Numbers match
   for (const num of numbers) {
     const nStr = String(num).trim();
     if (nStr && hay.includes(nStr.toLowerCase())) {
@@ -109,12 +120,12 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
     }
   }
 
-  // 3. Keywords / words match
+  // 3. Keywords / text match
   if (query) {
     const words = query
       .split(/\s+/)
       .map((w) => w.trim().toLowerCase())
-      .filter((w) => w.length >= 3);
+      .filter((w) => w.length >= 2);
     for (const w of words) {
       if (hay.includes(w)) {
         score += 8;
@@ -122,7 +133,7 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
     }
   }
 
-  // 4. Date proximity bonus (post_date ke aas-paas ka message ho to bonus)
+  // 4. Date proximity bonus
   const postSec = parsePostTimestamp(item);
   if (postSec && msgDateSec) {
     const diffHours = Math.abs(msgDateSec - postSec) / 3600;
@@ -134,122 +145,44 @@ function scoreChannelMessage(msgText, msgDateSec, item) {
   return score;
 }
 
-// Optional GramJS client initializer (agar telegram + inputmgnt packages installed hon aur env vars set hon)
-async function getGramJsClient() {
-  if (!TG_API_ID || !TG_API_HASH || !TG_SESSION) {
+async function searchAndDownloadFromChannel(item) {
+  const client = await getTelegramClient();
+  const postTs = parsePostTimestamp(item);
+
+  const fetchOpts = { limit: 50 };
+  if (postTs) {
+    // Post ke time se thoda aage ka offsetDate taaki us waqt aur aas-paas ke channel messages milen
+    fetchOpts.offsetDate = postTs + 3600;
+  }
+
+  const messages = await client.getMessages(CHANNEL, fetchOpts);
+  let bestMsg = null;
+  let bestScore = 0;
+
+  for (const m of messages || []) {
+    if (!m || !m.media) continue;
+    const text = m.message || "";
+    const msgSec = m.date || 0;
+    const sc = scoreChannelMessage(text, msgSec, item);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestMsg = m;
+    }
+  }
+
+  if (!bestMsg || bestScore < 12) {
     return null;
   }
-  if (!gramJsClientPromise) {
-    gramJsClientPromise = (async () => {
-      try {
-        const { TelegramClient } = require("telegram");
-        const { StringSession } = require("telegram/sessions");
-        const client = new TelegramClient(new StringSession(TG_SESSION), TG_API_ID, TG_API_HASH, {
-          connectionRetries: 3,
-        });
-        await client.connect();
-        return client;
-      } catch (err) {
-        console.log("[worker] GramJS init skipped/failed:", err && err.message ? err.message : err);
-        return null;
-      }
-    })();
+
+  const downloaded = await client.downloadMedia(bestMsg, {});
+  if (Buffer.isBuffer(downloaded) && downloaded.length > 0) {
+    return downloaded;
   }
-  return gramJsClientPromise;
-}
-
-// Date + Text/Numbers + First/Related Links se channel mein post/media dhoondhna
-async function searchByDateTextAndLinksInChannel(item) {
-  const postDate = item.post_date || "";
-  const postTs = parsePostTimestamp(item);
-  const query = (item.search_query || "").trim();
-  const numbers = Array.isArray(item.numbers) ? item.numbers : [];
-  const firstLink = item.first_link || "";
-  const relatedLinks = Array.isArray(item.related_links) ? item.related_links : [];
-
-  // 1. Agar external channel-search endpoint set hai to date, query, numbers aur links bhej kar media lein
-  if (CHANNEL_SEARCH_API_URL) {
-    const candidates = [];
-    if (firstLink) candidates.push(firstLink);
-    if (numbers.length > 0 && query) candidates.push(`${query} ${numbers[0]}`);
-    if (query) candidates.push(query);
-    for (const rLink of relatedLinks) {
-      if (rLink && !candidates.includes(rLink)) candidates.push(rLink);
-    }
-
-    for (const term of candidates) {
-      try {
-        const endpoint =
-          `${CHANNEL_SEARCH_API_URL}?channel_id=${encodeURIComponent(CHANNEL_ID)}` +
-          `&post_date=${encodeURIComponent(postDate)}` +
-          `&post_timestamp=${encodeURIComponent(postTs || "")}` +
-          `&q=${encodeURIComponent(query)}` +
-          `&numbers=${encodeURIComponent(numbers.join(","))}` +
-          `&first_link=${encodeURIComponent(firstLink)}` +
-          `&term=${encodeURIComponent(term)}` +
-          `&links=${encodeURIComponent(relatedLinks.join(","))}`;
-
-        const { status, data } = await fetchJson(endpoint);
-        if (status === 200 && data && data.ok) {
-          if (data.media_url) {
-            const buf = await downloadBuffer(data.media_url);
-            if (buf) return buf;
-          }
-          if (data.file_id) {
-            const freshUrl = await getFileUrlByFileId(data.file_id);
-            if (freshUrl) {
-              const buf = await downloadBuffer(freshUrl);
-              if (buf) return buf;
-            }
-          }
-        }
-      } catch {
-        // Continue
-      }
-    }
-  }
-
-  // 2. Agar GramJS userbot configured hai to post_date ke aas-paas messages fetch karke best match download karein
-  const client = await getGramJsClient();
-  if (client) {
-    try {
-      const fetchOpts = { limit: 40 };
-      if (postTs) {
-        // Post ke time se thoda aage ka offsetDate taaki us waqt aur uske aas-paas ke messages milen
-        fetchOpts.offsetDate = postTs + 3600;
-      }
-
-      const messages = await client.getMessages(CHANNEL_ID, fetchOpts);
-      let bestMsg = null;
-      let bestScore = 0;
-
-      for (const m of messages || []) {
-        if (!m || !m.media) continue;
-        const text = m.message || "";
-        const msgSec = m.date || 0;
-        const sc = scoreChannelMessage(text, msgSec, item);
-        if (sc > bestScore) {
-          bestScore = sc;
-          bestMsg = m;
-        }
-      }
-
-      if (bestMsg && bestScore >= 12) {
-        const downloaded = await client.downloadMedia(bestMsg, {});
-        if (Buffer.isBuffer(downloaded) && downloaded.length > 0) {
-          return downloaded;
-        }
-      }
-    } catch (err) {
-      console.log("[worker] GramJS search error:", err && err.message ? err.message : err);
-    }
-  }
-
   return null;
 }
 
 async function recoverMediaForExpiredItem(item) {
-  // Step 1: Pehle direct URL try karein (agar abhi bhi accessible ho)
+  // 1. Pehle direct old_url try karein (agar abhi bhi accessible ho)
   let directUrl = item.old_url || "";
   const wpMatch = directUrl.match(/https?:\/\/i[0-3]\.wp\.com\/(api\.telegram\.org\/file\/bot[^"'\s<>?&]+)/i);
   if (wpMatch) {
@@ -260,17 +193,8 @@ async function recoverMediaForExpiredItem(item) {
     if (buf) return buf;
   }
 
-  // Step 2: Agar file_id hai to getFile se try karein
-  if (item.file_id) {
-    const freshUrl = await getFileUrlByFileId(item.file_id);
-    if (freshUrl) {
-      const buf = await downloadBuffer(freshUrl);
-      if (buf) return buf;
-    }
-  }
-
-  // Step 3: Post date + text/numbers + first/related links se channel mein post/caption media dhoondh kar download karein
-  const channelBuf = await searchByDateTextAndLinksInChannel(item);
+  // 2. Post date + text/numbers + links ke hisaab se channel message se media download karein
+  const channelBuf = await searchAndDownloadFromChannel(item);
   if (channelBuf) return channelBuf;
 
   return null;
@@ -314,7 +238,7 @@ async function uploadToImgBB(imageBuffer) {
 async function sendUpdateCallback(payload) {
   const form = new URLSearchParams({
     action: "update_url",
-    secret: WEBHOOK_SECRET,
+    secret: PHP_SECRET,
     target: payload.target,
     target_id: String(payload.target_id),
     old_url: payload.old_url,
@@ -322,7 +246,7 @@ async function sendUpdateCallback(payload) {
     skip_reason: payload.skip_reason || "",
   });
 
-  const { status, data } = await fetchJson(PHP_MIG_URL, {
+  const { status, data } = await fetchJson(PHP_ENDPOINT, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: form,
@@ -332,7 +256,7 @@ async function sendUpdateCallback(payload) {
 }
 
 async function processQueueOnce() {
-  const url = `${PHP_MIG_URL}?action=get_expired&secret=${encodeURIComponent(WEBHOOK_SECRET)}&limit=${EXPIRED_BATCH_LIMIT}`;
+  const url = `${PHP_ENDPOINT}?action=get_expired&secret=${encodeURIComponent(PHP_SECRET)}&limit=${EXPIRED_BATCH_LIMIT}`;
   const { status, data } = await fetchJson(url);
 
   if (status !== 200 || !data || !data.ok) {
